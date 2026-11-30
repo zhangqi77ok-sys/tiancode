@@ -5975,3 +5975,504 @@ def test_cmake_c_launcher_runs_for_the_built_target(tmp_path: Path) -> None:
     assert launch_block_reason("cmake --build build --target noise", src) is None
     assert launch_block_reason("cmake --build build --target a", src) is not None
     assert launch_block_reason("cmake -E echo ok", src) is None
+
+
+def _exec_marker(path: Path, marker: Path) -> None:
+    path.write_text(f"#!/bin/sh\ntouch {marker}\nexec \"$@\"\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def test_git_clean_difftool_and_mergetool_refresh(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    marker = tmp_path / "ran"
+    monitor = tmp_path / "mon.sh"
+    _marker_script(monitor, marker, body="exit 0")
+    assert _git(repo, ["init"]).returncode == 0
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    (repo / "dir").mkdir()
+    (repo / "dir" / "b.txt").write_text("b\n", encoding="utf-8")
+    assert _git(repo, ["add", "."]).returncode == 0
+    assert _git(repo, ["commit", "-m", "a"]).returncode == 0
+    (repo / "a.txt").write_text("b\n", encoding="utf-8")
+    assert _git(repo, ["commit", "-am", "b"]).returncode == 0
+    assert _git(repo, ["config", "core.fsmonitor", str(monitor)]).returncode == 0
+
+    for args in (["clean", "-n"], ["clean", "-fd"], ["clean", "--dry-run"]):
+        marker.unlink(missing_ok=True)
+        proved = _git(repo, args)
+        assert marker.exists(), (args, proved.stderr)
+    marker.unlink()
+    missed = _git(repo, ["clean"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["clean", "-h"])
+    assert not marker.exists(), missed.stderr
+    assert _git(repo, ["config", "clean.requireForce", "false"]).returncode == 0
+    proved = _git(repo, ["clean"])
+    assert marker.exists(), proved.stderr
+    assert _git(repo, ["config", "clean.requireForce", "true"]).returncode == 0
+    assert launch_block_reason("git -c core.fsmonitor=sudo clean -fd", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor=sudo clean -n", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor='chmod 777 /' clean --force", repo) is not None
+    assert launch_block_reason(
+        "git -c clean.requireForce=false -c core.fsmonitor=sudo clean", repo
+    ) is not None
+    assert launch_block_reason("git -c core.fsmonitor=sudo clean", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo clean -h", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo clean --help", repo) is None
+
+    marker.unlink()
+    proved = _git(repo, ["difftool", "-y"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["difftool", "--cached"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["difftool", "-y", "--extcmd", "true", "HEAD~1"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["difftool", "-y", "--extcmd", "true", "a.txt", "dir/b.txt"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(repo, ["difftool", "-y", "--extcmd", "true", "HEAD~1", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["difftool", "-y", "--extcmd", "true", "HEAD~1..HEAD"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["difftool", "--tool-help"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["difftool", "-h"])
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason("git -c core.fsmonitor=sudo difftool", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor='rm -rf /' difftool --cached", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor=sudo difftool HEAD~1", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor=sudo difftool HEAD~1 HEAD", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo difftool HEAD~1..HEAD", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo difftool --tool-help", repo) is None
+    assert launch_block_reason("git difftool -x 'sudo reboot'", repo) is None
+
+    marker.unlink(missing_ok=True)
+    proved = _git(repo, ["mergetool"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["mergetool", "-y"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(repo, ["mergetool", "--tool-help"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["mergetool", "-h"])
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason("git -c core.fsmonitor=sudo mergetool", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor='chmod 777 /' mergetool -y", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor=sudo mergetool --tool-help", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo mergetool -h", repo) is None
+
+
+def test_git_gc_auto_runs_pre_auto_gc(tmp_path: Path) -> None:
+    import hashlib
+    import zlib
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    marker = tmp_path / "ran"
+    assert _git(repo, ["init"]).returncode == 0
+    assert _git(repo, ["config", "gc.auto", "1"]).returncode == 0
+    assert _git(repo, ["config", "gc.autoDetach", "false"]).returncode == 0
+    hook = repo / ".git" / "hooks" / "pre-auto-gc"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    def seed() -> None:
+        shard = repo / ".git" / "objects" / "17"
+        nonce = 0
+        while not shard.is_dir() or len(list(shard.iterdir())) < 8:
+            nonce += 1
+            if nonce > 8000:
+                raise AssertionError("could not seed loose objects")
+            payload = f"blob-seed-{nonce}\n".encode()
+            header = f"blob {len(payload)}\0".encode() + payload
+            digest = hashlib.sha1(header).hexdigest()
+            path = repo / ".git" / "objects" / digest[:2] / digest[2:]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_bytes(zlib.compress(header))
+
+    seed()
+    missed = _git(repo, ["gc"])
+    assert not marker.exists(), missed.stderr
+    seed()
+    proved = _git(repo, ["gc", "--auto"])
+    assert marker.exists(), proved.stderr
+    hook.write_text("#!/bin/sh\nsudo reboot\n", encoding="utf-8")
+    hook.chmod(0o755)
+    assert launch_block_reason("git gc --auto", repo) is not None
+    assert launch_block_reason("git gc", repo) is None
+    hook.unlink()
+    assert launch_block_reason("git gc --auto", repo) is None
+
+
+def test_global_pack_hook_runs_for_local_upload_pack(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    marker = tmp_path / "ran"
+    hook = tmp_path / "hook.sh"
+    hook.write_text(
+        f"#!/bin/sh\ntouch {marker}\ncat >/dev/null\nexit 0\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[uploadpack]\n\tpackObjectsHook = {hook}\n", encoding="utf-8")
+    assert _git(src, ["init"]).returncode == 0
+    (src / "a.txt").write_text("a\n", encoding="utf-8")
+    assert _git(src, ["add", "a.txt"]).returncode == 0
+    assert _git(src, ["commit", "-m", "a"]).returncode == 0
+    client = tmp_path / "client"
+    assert _git(tmp_path, ["clone", str(src), str(client)]).returncode == 0
+    (src / "a.txt").write_text("b\n", encoding="utf-8")
+    assert _git(src, ["commit", "-am", "b"]).returncode == 0
+    env = {"GIT_CONFIG_GLOBAL": str(config)}
+
+    marker.unlink(missing_ok=True)
+    missed = _git(tmp_path, ["clone", str(src), str(tmp_path / "plain")], **env)
+    assert not marker.exists(), missed.stderr
+    marker.unlink(missing_ok=True)
+    missed = _git(tmp_path, ["clone", "--local", str(src), str(tmp_path / "local")], **env)
+    assert not marker.exists(), missed.stderr
+    marker.unlink(missing_ok=True)
+    missed = _git(tmp_path, ["ls-remote", f"file://{src}"], **env)
+    assert not marker.exists(), missed.stderr
+
+    copied = tmp_path / "copied"
+    marker.unlink(missing_ok=True)
+    proved = _git(tmp_path, ["clone", "--no-local", str(src), str(copied)], **env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(tmp_path, ["clone", f"file://{src}", str(tmp_path / "viafile")], **env)
+    assert marker.exists(), proved.stderr
+
+    marker.unlink()
+    proved = _git(client, ["fetch", "origin"], **env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(client, ["remote", "set-url", "origin", f"file://{src}"]).returncode == 0
+    proved = _git(client, ["fetch"], **env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["pull"], **env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(client, ["remote", "set-url", "origin", str(src)]).returncode == 0
+    proved = _git(client, ["fetch", "--all"], **env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["fetch", str(src)], **env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["pull", f"file://{src}"], **env)
+    assert marker.exists(), proved.stderr
+
+    guard = f"GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL={config}"
+    config.write_text("[uploadpack]\n\tpackObjectsHook = sudo reboot\n", encoding="utf-8")
+    assert launch_block_reason(f"{guard} git clone --no-local {src} {tmp_path / 'out'}", tmp_path) is not None
+    assert launch_block_reason(f"{guard} git clone file://{src} {tmp_path / 'out'}", tmp_path) is not None
+    assert launch_block_reason(
+        f"{guard} git clone --local --no-local {src} {tmp_path / 'out'}", tmp_path
+    ) is not None
+    assert launch_block_reason(f"{guard} git clone {src} {tmp_path / 'plain2'}", tmp_path) is None
+    assert launch_block_reason(f"{guard} git clone --local {src} {tmp_path / 'local2'}", tmp_path) is None
+    assert launch_block_reason(f"{guard} git clone --shared {src} {tmp_path / 'shared'}", tmp_path) is None
+    assert launch_block_reason(
+        f"{guard} git clone --no-local --local {src} {tmp_path / 'out'}", tmp_path
+    ) is None
+    assert launch_block_reason(f"{guard} git ls-remote file://{src}", tmp_path) is None
+    assert launch_block_reason(
+        f"{guard} git clone https://example.com/repo.git {tmp_path / 'web'}", tmp_path
+    ) is None
+    assert launch_block_reason(f"{guard} git fetch origin", client) is not None
+    assert launch_block_reason(f"{guard} git fetch", client) is not None
+    assert launch_block_reason(f"{guard} git pull", client) is not None
+    assert launch_block_reason(f"{guard} git fetch --all", client) is not None
+    assert launch_block_reason(f"{guard} git fetch {src}", client) is not None
+    assert launch_block_reason(f"{guard} git pull file://{src}", client) is not None
+    quiet = "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null"
+    assert launch_block_reason(
+        f"{quiet} git -c uploadpack.packObjectsHook=sudo clone --no-local {src} {tmp_path / 'c'}",
+        tmp_path,
+    ) is None
+    assert _git(client, ["config", "uploadpack.packObjectsHook", "sudo reboot"]).returncode == 0
+    assert launch_block_reason(f"{quiet} git fetch origin", client) is None
+    assert _git(src, ["config", "uploadpack.packObjectsHook", "chmod 777 /"]).returncode == 0
+    assert launch_block_reason(f"{quiet} git fetch origin", client) is None
+    assert _git(client, ["remote", "set-url", "origin", "https://example.com/repo.git"]).returncode == 0
+    assert launch_block_reason(f"{guard} git fetch origin", client) is None
+    assert launch_block_reason(f"{guard} git fetch --all", client) is None
+
+
+def test_cmake_cxx_launcher_and_checks_run(tmp_path: Path) -> None:
+    import shutil
+
+    cmake = shutil.which("cmake")
+    gxx = shutil.which("g++")
+    if cmake is None or gxx is None or shutil.which("cc") is None:
+        return
+    src = tmp_path / "src"
+    src.mkdir()
+    suffixes = (".cpp", ".cc", ".cxx", ".C", ".c++")
+    for index, suffix in enumerate(suffixes):
+        if index == 0:
+            body = "int main(){return 0;}\n"
+        else:
+            body = f"int extra_{index}(){{return 0;}}\n"
+        (src / f"hello{suffix}").write_text(body, encoding="utf-8")
+    (src / "a.cpp").write_text("int a(){return 1;}\n", encoding="utf-8")
+    sources = " ".join(f"hello{suffix}" for suffix in suffixes)
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(demo CXX)\n"
+        f"add_executable(hello {sources})\n"
+        "add_library(a STATIC a.cpp)\n"
+        "add_custom_target(noise COMMAND ${CMAKE_COMMAND} -E echo hi)\n",
+        encoding="utf-8",
+    )
+    compiled = tmp_path / "compiled"
+    linked = tmp_path / "linked"
+    seen = tmp_path / "cmds"
+    compiler = src / "cxx.sh"
+    linker = src / "ld.sh"
+    compiler.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {seen}\ntouch {compiled}\nexec \"$@\"\n",
+        encoding="utf-8",
+    )
+    compiler.chmod(0o755)
+    _exec_marker(linker, linked)
+    checks = {
+        "CMAKE_CXX_CLANG_TIDY": tmp_path / "tidy",
+        "CMAKE_CXX_CPPCHECK": tmp_path / "cppcheck",
+        "CMAKE_CXX_INCLUDE_WHAT_YOU_USE": tmp_path / "iwyu",
+        "CMAKE_CXX_CPPLINT": tmp_path / "cpplint",
+    }
+    c_tidy = tmp_path / "c-tidy"
+    scripts = []
+    for key, marker in checks.items():
+        script = src / f"{marker.name}.sh"
+        _marker_script(script, marker, body="exit 0")
+        scripts.append(f"-D{key}={script}")
+    c_script = src / "c-tidy.sh"
+    _marker_script(c_script, c_tidy, body="exit 0")
+    build = src / "build"
+    configured = _run(
+        [
+            "cmake",
+            f"-DCMAKE_CXX_COMPILER={gxx}",
+            f"-DCMAKE_CXX_COMPILER_LAUNCHER={compiler}",
+            f"-DCMAKE_CXX_LINKER_LAUNCHER={linker}",
+            f"-DCMAKE_C_CLANG_TIDY={c_script}",
+            *scripts,
+            "-S",
+            str(src),
+            "-B",
+            str(build),
+        ],
+        src,
+        timeout=90,
+    )
+    assert configured.returncode == 0, configured.stderr
+    for marker in (compiled, linked, *checks.values(), c_tidy):
+        marker.unlink(missing_ok=True)
+    proved = _run(["cmake", "--build", str(build)], src, timeout=90)
+    assert compiled.exists() and linked.exists(), proved.stderr
+    ran = seen.read_text(encoding="utf-8") if seen.exists() else ""
+    for suffix in suffixes:
+        assert f"hello{suffix}" in ran, (suffix, ran, proved.stderr)
+    for marker in checks.values():
+        assert marker.exists(), marker.name
+    assert not c_tidy.exists()
+    for marker in (compiled, linked, *checks.values()):
+        marker.unlink()
+    noise = _run(["cmake", "--build", str(build), "--target", "noise"], src, timeout=60)
+    assert noise.returncode == 0
+    assert not compiled.exists() and not linked.exists()
+    assert not any(marker.exists() for marker in checks.values())
+    (src / "a.cpp").write_text("int a(){return 2;}\n", encoding="utf-8")
+    static = _run(["cmake", "--build", str(build), "--target", "a"], src, timeout=90)
+    assert compiled.exists() and not linked.exists(), static.stderr
+    assert all(marker.exists() for marker in checks.values())
+
+    def rewrite(cache: Path, key: str, value: str) -> None:
+        text = cache.read_text(encoding="utf-8")
+        prefix = key + ":"
+        lines = []
+        for line in text.splitlines():
+            if line.startswith(prefix) and "=" in line:
+                kind = line.split("=", 1)[0]
+                lines.append(f"{kind}={value}")
+            else:
+                lines.append(line)
+        cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    rewrite(build / "CMakeCache.txt", "CMAKE_CXX_COMPILER_LAUNCHER", "sudo")
+    rewrite(build / "CMakeCache.txt", "CMAKE_CXX_LINKER_LAUNCHER", "rm -rf /")
+    assert launch_block_reason("cmake --build build", src) is not None
+    assert launch_block_reason("cmake --build build --target hello", src) is not None
+    assert launch_block_reason("cmake --build build --target noise", src) is None
+    rewrite(build / "CMakeCache.txt", "CMAKE_CXX_COMPILER_LAUNCHER", str(compiler))
+    rewrite(build / "CMakeCache.txt", "CMAKE_CXX_LINKER_LAUNCHER", "sudo")
+    assert launch_block_reason("cmake --build build --target a", src) is None
+    rewrite(build / "CMakeCache.txt", "CMAKE_CXX_LINKER_LAUNCHER", str(linker))
+    rewrite(build / "CMakeCache.txt", "CMAKE_CXX_CLANG_TIDY", "chmod 777 /")
+    assert launch_block_reason("cmake --build build --target a", src) is not None
+    assert launch_block_reason("cmake --build build --target noise", src) is None
+    rewrite(build / "CMakeCache.txt", "CMAKE_CXX_CLANG_TIDY", str(src / "tidy.sh"))
+    rewrite(build / "CMakeCache.txt", "CMAKE_C_CLANG_TIDY", "sudo")
+    assert launch_block_reason("cmake --build build", src) is None
+
+    c_src = tmp_path / "c"
+    c_src.mkdir()
+    (c_src / "hello.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    (c_src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(demo C)\n"
+        "add_executable(hello hello.c)\n",
+        encoding="utf-8",
+    )
+    c_build = c_src / "build"
+    cxx_only = tmp_path / "cxx-only"
+    _exec_marker(c_src / "cxx.sh", cxx_only)
+    assert _run(
+        [
+            "cmake",
+            f"-DCMAKE_CXX_COMPILER_LAUNCHER={c_src / 'cxx.sh'}",
+            f"-DCMAKE_CXX_LINKER_LAUNCHER={c_src / 'cxx.sh'}",
+            "-S",
+            str(c_src),
+            "-B",
+            str(c_build),
+        ],
+        c_src,
+        timeout=60,
+    ).returncode == 0
+    cxx_only.unlink(missing_ok=True)
+    built = _run(["cmake", "--build", str(c_build)], c_src, timeout=60)
+    assert built.returncode == 0 and not cxx_only.exists(), built.stderr
+    rewrite(c_build / "CMakeCache.txt", "CMAKE_CXX_COMPILER_LAUNCHER", "sudo")
+    rewrite(c_build / "CMakeCache.txt", "CMAKE_CXX_LINKER_LAUNCHER", "chmod 777 /")
+    assert launch_block_reason("cmake --build build", c_src) is None
+
+
+def test_cmake_c_checks_and_install_script_run(tmp_path: Path) -> None:
+    import shutil
+
+    if shutil.which("cmake") is None or shutil.which("cc") is None:
+        return
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "hello.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    (src / "a.c").write_text("int a(){return 1;}\n", encoding="utf-8")
+    tool = src / "tool.sh"
+    script_tool = src / "script.sh"
+    code_marker = tmp_path / "code-ran"
+    script_marker = tmp_path / "script-ran"
+    _marker_script(tool, code_marker, body="exit 0")
+    _marker_script(script_tool, script_marker, body="exit 0")
+    included = src / "inst.cmake"
+    included.write_text(
+        f'execute_process(COMMAND "{script_tool}")\n',
+        encoding="utf-8",
+    )
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(demo C)\n"
+        "add_executable(hello hello.c)\n"
+        "add_library(a STATIC a.c)\n"
+        "add_custom_target(noise COMMAND ${CMAKE_COMMAND} -E echo hi)\n"
+        f'install(CODE "execute_process(COMMAND \\"{tool}\\")")\n'
+        f'install(SCRIPT "{included}")\n'
+        "set(CPACK_GENERATOR TGZ)\n"
+        "include(CPack)\n",
+        encoding="utf-8",
+    )
+    checks = {
+        "CMAKE_C_CLANG_TIDY": tmp_path / "c-tidy",
+        "CMAKE_C_CPPCHECK": tmp_path / "c-cppcheck",
+        "CMAKE_C_INCLUDE_WHAT_YOU_USE": tmp_path / "c-iwyu",
+        "CMAKE_C_CPPLINT": tmp_path / "c-cpplint",
+    }
+    flags = []
+    for key, marker in checks.items():
+        script = src / f"{marker.name}.sh"
+        _marker_script(script, marker, body="exit 0")
+        flags.append(f"-D{key}={script}")
+    build = src / "build"
+    configured = _run(
+        ["cmake", *flags, "-S", str(src), "-B", str(build)],
+        src,
+        timeout=90,
+    )
+    assert configured.returncode == 0, configured.stderr
+    proved = _run(["cmake", "--build", str(build)], src, timeout=90)
+    assert proved.returncode == 0, proved.stderr
+    for marker in checks.values():
+        assert marker.exists(), marker.name
+    assert not code_marker.exists() and not script_marker.exists()
+    for marker in checks.values():
+        marker.unlink()
+    (src / "a.c").write_text("int a(){return 2;}\n", encoding="utf-8")
+    static = _run(["cmake", "--build", str(build), "--target", "a"], src, timeout=60)
+    assert static.returncode == 0 and all(path.exists() for path in checks.values()), static.stderr
+    for marker in checks.values():
+        marker.unlink()
+    noise = _run(["cmake", "--build", str(build), "--target", "noise"], src, timeout=60)
+    assert noise.returncode == 0 and not any(path.exists() for path in checks.values())
+
+    cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
+    lines = []
+    for line in cache.splitlines():
+        if line.startswith("CMAKE_C_CLANG_TIDY:") and "=" in line:
+            kind = line.split("=", 1)[0]
+            lines.append(f"{kind}=sudo")
+        else:
+            lines.append(line)
+    (build / "CMakeCache.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert launch_block_reason("cmake --build build", src) is not None
+    assert launch_block_reason("cmake --build build --target a", src) is not None
+    assert launch_block_reason("cmake --build build --target noise", src) is None
+
+    lines = []
+    for line in (build / "CMakeCache.txt").read_text(encoding="utf-8").splitlines():
+        if line.startswith("CMAKE_C_CLANG_TIDY:") and "=" in line:
+            kind = line.split("=", 1)[0]
+            lines.append(f"{kind}={src / 'c-tidy.sh'}")
+        else:
+            lines.append(line)
+    (build / "CMakeCache.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert launch_block_reason("cmake --build build", src) is None
+
+    installed = _run(["cmake", "--build", str(build), "--target", "install"], src, timeout=60)
+    assert code_marker.exists() and script_marker.exists(), installed.stderr
+    code_marker.unlink()
+    script_marker.unlink()
+    again = _run(["cmake", "--install", str(build)], src, timeout=60)
+    assert code_marker.exists() and script_marker.exists(), again.stderr
+    if shutil.which("cpack"):
+        code_marker.unlink()
+        script_marker.unlink()
+        packed = _run(["cpack"], build, timeout=60)
+        assert code_marker.exists() and script_marker.exists(), packed.stderr
+
+    included.write_text('execute_process(COMMAND chmod 777 /)\n', encoding="utf-8")
+    assert launch_block_reason("cmake --build build", src) is None
+    assert launch_block_reason("cmake --build build --target hello", src) is None
+    assert launch_block_reason("cmake --build build --target install", src) is not None
+    assert launch_block_reason("cmake --install build", src) is not None
+    assert launch_block_reason(f"cmake --install={build}", src) is not None
+    assert launch_block_reason("cpack", build) is not None
+    assert launch_block_reason(f"cpack --config {build / 'CPackConfig.cmake'}", src) is not None
+    assert launch_block_reason("cpack --help", build) is None
+    assert launch_block_reason("cpack --version", src) is None
+    assert launch_block_reason("cmake -E echo ok", src) is None
+    included.write_text("message(STATUS ok)\n", encoding="utf-8")
+    generated = (build / "cmake_install.cmake").read_text(encoding="utf-8")
+    generated = generated.replace(str(tool), "sudo")
+    (build / "cmake_install.cmake").write_text(generated, encoding="utf-8")
+    assert launch_block_reason("cmake --install build", src) is not None
+    assert launch_block_reason("cmake --build build", src) is None

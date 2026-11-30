@@ -15,22 +15,34 @@ process, not a file in the workspace.
 The check is a bounded reader, not a full make implementation. It does expand
 `$(call)`, `$(foreach)`, and `$(eval)` far enough to see a recipe those
 functions write, and it applies a suffix rule when the prerequisite file is
-already in the working directory. `$(wildcard)`, secondary expansion, and a
-prerequisite that itself has to be built are not modeled. `$(shell)` inside a
-recursive variable is checked when that variable is expanded into a recipe
-that would run, and immediately when the assignment or `$(eval)` runs while
-the file is read. Make runs those functions and recipe lines through `SHELL`.
-A command-line `SHELL` replaces the makefile, including for `$(shell)` while
-the file is read; `make -n` still does not start a recipe. The environment
-`SHELL` is ignored. When a target has no recipe and a built-in source is
-already in the directory, that rule's tool is checked. GNU make 4.3's
-order is followed: `YACC`, `LEX`, `CTANGLE`, then `CC` / `CXX` / `PC` /
-`FC` / `OBJC` / `AS` / `M2C` for the object or the link, `CC` again to
-preprocess `.S` into `.s` and to link `.s` / `.S`, `TEX` / `TEXI2DVI`,
-`MAKEINFO`, `CWEAVE`, `WEAVE`, and `TANGLE`. The first source that is
-already present wins. A tool that was not set is the system one and is
-left alone. `.s` to `.o` uses `AS`, not `CC`. `.S` to `.o` uses `CC`, not
-`CPP`.
+already in the working directory. `$(wildcard)` and secondary expansion are
+not modeled. A prerequisite that is not on disk is not chased, except one
+archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
+runs `AR` when that source is already present. A source that is already on
+disk is still rebuilt when it is strictly older than the built-in file that
+produces it, or when that file is itself out of date the same way. Make uses
+the first such producer that exists; a later one does not run while the
+earlier file exists and is current. `$(shell)` inside a recursive variable is
+checked when that variable is expanded into a recipe that would run, and
+immediately when the assignment or `$(eval)` runs while the file is read.
+Make runs those functions and recipe lines through `SHELL`. A command-line
+`SHELL` replaces the makefile, including for `$(shell)` while the file is
+read; `make -n` still does not start an ordinary recipe. `CO` does run under
+`-n`, `-q`, and `--question`, because its recipe starts with `+`, and it does
+not run under `-t` or `--touch`. The environment `SHELL` is ignored. When a
+target has no recipe and a built-in source is already in the directory, that
+rule's tool is checked. GNU make 4.3's order is followed: `YACC`, `LEX`,
+`CTANGLE`, then `CC` / `CXX` / `PC` / `FC` / `OBJC` / `AS` / `M2C` for the
+object or the link, `CC` again to preprocess `.S` into `.s` and to link `.s`
+/ `.S`, `TEX` / `TEXI2DVI`, `MAKEINFO`, `CWEAVE`, `WEAVE`, and `TANGLE`.
+`.ln` uses `LINT`. `.ln` from a missing `.c` also runs `YACC` or `LEX` and
+`RM`. An older `.c` is rebuilt with `YACC` before `LINT` when `.y` is newer;
+that rebuild does not run `RM`. `.F` and `.r` preprocess to `.f` with `FC`.
+A missing target is checked out with `CO` from `,v` / `RCS` or `GET` from
+`s.` / `SCCS` when no earlier rule matches. The first source that is already
+present wins. A tool that was not set is the system one and is left alone.
+`.s` to `.o` uses `AS`, not `CC`, unless `.S` is newer than `.s` and the
+preprocess runs `CC` first. `.S` to `.o` uses `CC`, not `CPP`.
 """
 
 from __future__ import annotations
@@ -801,79 +813,198 @@ def _dangerous_recipe(text: str) -> bool:
 # An empty target suffix is the link rule (`%: %.o` before `%: %.c`).
 # A `.c` and a `.cc` for the same stem use `CC`, which is make's order.
 # Linking a lone `.cc` / `.cpp` / `.C` uses `CXX`. Linking a lone `.s` or
-# `.S` uses `CC`, not `AS`.
+# `.S` uses `CC`, not `AS`. `.c` from `.l` also runs `RM`. `.ln` from `.y`
+# or `.l` runs that tool, `LINT`, and `RM`. `.c` wins over `.y` for `.ln`
+# when `foo.c` is current. A newer `foo.y` rebuilds `foo.c` with `YACC`
+# before `LINT`, and that step does not use `RM`. An older `foo.y` does
+# not lose to a newer `foo.l`.
 _BUILTIN_RULES = (
-    (".c", ".y", "YACC"),
-    (".c", ".l", "LEX"),
-    (".c", ".w", "CTANGLE"),
-    (".m", ".ym", "YACC"),
-    (".r", ".l", "LEX"),
-    (".o", ".c", "CC"),
-    (".o", ".cc", "CXX"),
-    (".o", ".C", "CXX"),
-    (".o", ".cpp", "CXX"),
-    (".o", ".p", "PC"),
-    (".o", ".f", "FC"),
-    (".o", ".F", "FC"),
-    (".o", ".m", "OBJC"),
-    (".o", ".r", "FC"),
-    (".o", ".s", "AS"),
-    (".o", ".S", "CC"),
-    (".o", ".mod", "M2C"),
-    (".s", ".S", "CC"),
-    (".sym", ".def", "M2C"),
-    (".dvi", ".tex", "TEX"),
-    (".dvi", ".texinfo", "TEXI2DVI"),
-    (".dvi", ".texi", "TEXI2DVI"),
-    (".dvi", ".txinfo", "TEXI2DVI"),
-    (".info", ".texinfo", "MAKEINFO"),
-    (".info", ".texi", "MAKEINFO"),
-    (".info", ".txinfo", "MAKEINFO"),
-    (".tex", ".w", "CWEAVE"),
-    (".tex", ".web", "WEAVE"),
-    (".p", ".web", "TANGLE"),
-    ("", ".o", "CC"),
-    ("", ".c", "CC"),
-    ("", ".cc", "CXX"),
-    ("", ".C", "CXX"),
-    ("", ".cpp", "CXX"),
-    ("", ".p", "PC"),
-    ("", ".f", "FC"),
-    ("", ".F", "FC"),
-    ("", ".m", "OBJC"),
-    ("", ".r", "FC"),
-    ("", ".s", "CC"),
-    ("", ".S", "CC"),
-    ("", ".mod", "M2C"),
+    (".ln", ".c", ("LINT",)),
+    (".ln", ".y", ("YACC", "LINT", "RM")),
+    (".ln", ".l", ("LEX", "LINT", "RM")),
+    (".c", ".y", ("YACC",)),
+    (".c", ".l", ("LEX", "RM")),
+    (".c", ".w", ("CTANGLE",)),
+    (".f", ".F", ("FC",)),
+    (".f", ".r", ("FC",)),
+    (".m", ".ym", ("YACC",)),
+    (".r", ".l", ("LEX",)),
+    (".o", ".c", ("CC",)),
+    (".o", ".cc", ("CXX",)),
+    (".o", ".C", ("CXX",)),
+    (".o", ".cpp", ("CXX",)),
+    (".o", ".p", ("PC",)),
+    (".o", ".f", ("FC",)),
+    (".o", ".F", ("FC",)),
+    (".o", ".m", ("OBJC",)),
+    (".o", ".r", ("FC",)),
+    (".o", ".s", ("AS",)),
+    (".o", ".S", ("CC",)),
+    (".o", ".mod", ("M2C",)),
+    (".s", ".S", ("CC",)),
+    (".sym", ".def", ("M2C",)),
+    (".dvi", ".tex", ("TEX",)),
+    (".dvi", ".texinfo", ("TEXI2DVI",)),
+    (".dvi", ".texi", ("TEXI2DVI",)),
+    (".dvi", ".txinfo", ("TEXI2DVI",)),
+    (".info", ".texinfo", ("MAKEINFO",)),
+    (".info", ".texi", ("MAKEINFO",)),
+    (".info", ".txinfo", ("MAKEINFO",)),
+    (".tex", ".w", ("CWEAVE",)),
+    (".tex", ".web", ("WEAVE",)),
+    (".p", ".web", ("TANGLE",)),
+    ("", ".o", ("CC",)),
+    ("", ".c", ("CC",)),
+    ("", ".cc", ("CXX",)),
+    ("", ".C", ("CXX",)),
+    ("", ".cpp", ("CXX",)),
+    ("", ".p", ("PC",)),
+    ("", ".f", ("FC",)),
+    ("", ".F", ("FC",)),
+    ("", ".m", ("OBJC",)),
+    ("", ".r", ("FC",)),
+    ("", ".s", ("CC",)),
+    ("", ".S", ("CC",)),
+    ("", ".mod", ("M2C",)),
 )
 
 
-def _builtin_c_variable(target: str, directory: Path) -> str:
-    """The tool GNU make's built-in rule would run for this target.
+def _archive_member(target: str) -> str:
+    """The single member of `lib.a(foo.o)`. Empty when this is not that form.
+
+    `lib.a(foo.o bar.o)` is not one archive rule on this make, which was proved.
+    """
+    if target.count("(") != 1 or not target.endswith(")"):
+        return ""
+    archive, _, member = target.partition("(")
+    member = member[:-1]
+    if not archive or not member or any(char.isspace() for char in member):
+        return ""
+    return member
+
+
+def _checkout_programs(target: str, directory: Path) -> List[str]:
+    """`CO` or `GET` for a missing target, or nothing.
+
+    `file,v` wins over `s.file`. A target that already exists does not run
+    either program. The archive lives next to the file: `sub/blob,v` and
+    `sub/RCS/blob,v`, not `RCS/sub/blob,v`.
+    """
+    if not target or _prereq_present(directory, target):
+        return []
+    folder, _, name = target.rpartition("/")
+    prefix = f"{folder}/" if folder else ""
+    sources = (
+        (prefix + name + ",v", "CO"),
+        (prefix + "RCS/" + name + ",v", "CO"),
+        (prefix + "RCS/" + name, "CO"),
+        (prefix + "s." + name, "GET"),
+        (prefix + "SCCS/s." + name, "GET"),
+    )
+    for source, variable in sources:
+        if _prereq_present(directory, source):
+            return [variable]
+    return []
+
+
+def _mtime_ns(directory: Path, name: str) -> Optional[int]:
+    """The mtime make would compare. Unknown when this is not a regular file."""
+    path = directory / name
+    try:
+        if not path.is_file():
+            return None
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _builtin_source(target: str, target_suffix: str, source_suffix: str) -> str:
+    """The prerequisite name for one built-in rule, or empty when it does not apply."""
+    if target_suffix:
+        if target == target_suffix or not target.endswith(target_suffix):
+            return ""
+        stem = target[: -len(target_suffix)]
+        if not stem:
+            return ""
+        return stem + source_suffix
+    if not target:
+        return ""
+    return target + source_suffix
+
+
+def _stale_programs(intermediate: str, directory: Path, depth: int = 0) -> List[str]:
+    """Tools that rebuild `intermediate` before the recipe that uses it.
+
+    Make keeps the first built-in source that is already on disk. That source
+    is rebuilt when it is strictly newer than `intermediate`, or when it is
+    itself out of date the same way. A later source does not run while the
+    earlier file exists and is current. A missing file is not chased: the
+    caller already selected a source that is present.
+    """
+    if depth > 8 or not intermediate:
+        return []
+    current = _mtime_ns(directory, intermediate)
+    if current is None:
+        return []
+    for target_suffix, source_suffix, variables in _BUILTIN_RULES:
+        source = _builtin_source(intermediate, target_suffix, source_suffix)
+        if not source or not _prereq_present(directory, source):
+            continue
+        nested = _stale_programs(source, directory, depth + 1)
+        source_time = _mtime_ns(directory, source)
+        if nested or (source_time is not None and source_time > current):
+            return [*nested, *variables]
+        return []
+    return []
+
+
+def _suffix_programs(target: str, directory: Path) -> List[str]:
+    """Tools for one built-in suffix or link rule whose source is present."""
+    if not target:
+        return []
+    for target_suffix, source_suffix, variables in _BUILTIN_RULES:
+        source = _builtin_source(target, target_suffix, source_suffix)
+        if source and _prereq_present(directory, source):
+            return [*_stale_programs(source, directory), *variables]
+    return []
+
+
+def _builtin_programs(target: str, directory: Path) -> List[str]:
+    """Tools GNU make's built-in rule would run for this target.
 
     The source has to already be in the working directory. The first matching
     rule in `_BUILTIN_RULES` wins, which is make 4.3's order. A target named
-    `hello.c` is not a link of `hello.c.c`. `make CC=... hello` with `hello.c`
-    present was proved. The same pass proved `YACC`, `LEX`, `AS`, `FC`,
-    `CXX`, `TEX`, and `MAKEINFO`, and later `PC`, `OBJC`, `M2C`, `CTANGLE`,
-    `CWEAVE`, `TANGLE`, `WEAVE`, and `TEXI2DVI`. An `echo` recipe named `all`
-    does not consult them.
+    `hello.c` is not a link of `hello.c.c`. `lib.a(foo.o)` runs `AR` when
+    `foo.o` exists, and also the tool that would rebuild that member when it
+    is older than `foo.c` or `foo.cc`. A missing member is built the same way
+    and then archived. `CO` and `GET` apply only when no suffix or link rule
+    matched. An `echo` recipe named `all` does not consult them.
     """
-    if not target:
-        return ""
-    for target_suffix, source_suffix, variable in _BUILTIN_RULES:
-        if target_suffix:
-            if target == target_suffix or not target.endswith(target_suffix):
-                continue
-            stem = target[: -len(target_suffix)]
-            if not stem:
-                continue
-            source = stem + source_suffix
-        else:
-            source = target + source_suffix
-        if _prereq_present(directory, source):
-            return variable
-    return ""
+    member = _archive_member(target)
+    if member:
+        if _prereq_present(directory, member):
+            return [*_stale_programs(member, directory), "AR"]
+        built = _suffix_programs(member, directory)
+        if built:
+            return [*built, "AR"]
+        return []
+    found = _suffix_programs(target, directory)
+    if found:
+        return found
+    return _checkout_programs(target, directory)
+
+
+def _dry_co_programs(target: str, directory: Path) -> List[str]:
+    """`CO` still runs under `-n` and `-q`. Other built-ins do not.
+
+    `-t` is not this case: touch mode replaces the recipe.
+    """
+    if _archive_member(target) or _suffix_programs(target, directory):
+        return []
+    found = _checkout_programs(target, directory)
+    if found == ["CO"]:
+        return found
+    return []
 
 
 def _check_make_targets(
@@ -884,6 +1015,7 @@ def _check_make_targets(
     directory: Path,
     root: Path,
     command_line: Dict[str, str],
+    touch: bool = False,
 ) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
 
@@ -895,6 +1027,23 @@ def _check_make_targets(
         if reason:
             return reason
     if not run_recipes:
+        if touch:
+            return None
+        for target in targets:
+            if not target:
+                continue
+            explicit = parsed.rules.get(target)
+            if (
+                _has_recipe(explicit)
+                or _pattern_rule(parsed, target) is not None
+                or _suffix_rule(parsed, target, directory) is not None
+            ):
+                continue
+            for variable in _dry_co_programs(target, directory):
+                chosen = _command_value(command_line, parsed.variables, variable) or ""
+                reason = _make_program_reason(chosen, directory, root, variable)
+                if reason:
+                    return reason
         return None
     pending = [target for target in targets if target]
     seen: set = set()
@@ -911,8 +1060,7 @@ def _check_make_targets(
             recipe_rule = _suffix_rule(parsed, target, directory)
         rule = explicit or recipe_rule
         if rule is None:
-            variable = _builtin_c_variable(target, directory)
-            if variable:
+            for variable in _builtin_programs(target, directory):
                 chosen = _command_value(command_line, parsed.variables, variable) or ""
                 reason = _make_program_reason(chosen, directory, root, variable)
                 if reason:
@@ -951,6 +1099,7 @@ class _MakeInvoke:
     evals: List[str]
     overrides: Dict[str, str]
     command_line: Dict[str, str]
+    touch: bool = False
 
 
 _STDIN_MAKEFILE = re.compile(r"^(?:-|/dev/stdin|/dev/fd/\d+|/proc/self/fd/\d+)$")
@@ -970,6 +1119,7 @@ def _parse_make_argv(words: Sequence[str], cwd: Path, root: Path) -> tuple:
     files: List[str] = []
     targets: List[str] = []
     dry_run = False
+    touch = False
     evals: List[str] = []
     overrides: Dict[str, str] = {}
     command_line: Dict[str, str] = {}
@@ -1014,6 +1164,9 @@ def _parse_make_argv(words: Sequence[str], cwd: Path, root: Path) -> tuple:
                 files.append(arg)
             elif name == "--eval":
                 evals.append(_unquote_make_word(arg))
+            elif name == "--touch":
+                dry_run = True
+                touch = True
             elif name in {"--just-print", "--dry-run", "--recon", "--question"}:
                 dry_run = True
             index += 1
@@ -1044,14 +1197,19 @@ def _parse_make_argv(words: Sequence[str], cwd: Path, root: Path) -> tuple:
                     elif flag == "j" and arg and not arg.isdigit() and not rest:
                         pass
                     break
-                if flag in "nqt":
+                if flag == "t":
+                    dry_run = True
+                    touch = True
+                elif flag in "nq":
                     dry_run = True
                 cursor += 1
             index += 1
             continue
         targets.append(word)
         index += 1
-    return _MakeInvoke(directory, files, targets, dry_run, evals, overrides, command_line), None
+    return _MakeInvoke(
+        directory, files, targets, dry_run, evals, overrides, command_line, touch
+    ), None
 
 
 def _command_assignment(word: str) -> Optional[tuple]:
@@ -1287,6 +1445,7 @@ def _make_block(
         directory=invoke.directory,
         root=root,
         command_line=invoke.command_line,
+        touch=invoke.touch,
     )
 
 

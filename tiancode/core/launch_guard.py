@@ -174,6 +174,8 @@ def _reason_for(
         return _perl_reason(["perl"], assignments, cwd, root, parent)
     if program == "cmake":
         return _cmake_reason(words, cwd, root)
+    if program == "cpack":
+        return _cpack_reason(words, cwd, root)
     if program == "cargo":
         return _cargo_reason(words, cwd, root, assignments, parent)
     kind = _resolved_compiler_kind(program, parent)
@@ -284,6 +286,12 @@ def _git_reason(
             return "git 的配置会执行高危命令，已拒绝执行"
     if include_errors and sub and sub not in {"version", "help"}:
         return include_errors[0]
+    ambient, _ambient_helpers, ambient_error = _git_layered_config(None, assignments, parent)
+    if ambient_error and sub and sub not in {"version", "help"}:
+        return ambient_error
+    packed = _pack_hook_reason(use, config, ambient or {}, work)
+    if packed:
+        return packed
     foreach = _submodule_foreach_reason(use, work, root)
     if foreach:
         return foreach
@@ -1552,6 +1560,90 @@ def _config_remote_url(config: Dict[str, str], name: str) -> str:
     return config.get(f"remote.{name.lower()}.url", "").strip()
 
 
+def _pack_hook_reason(
+    words: Sequence[str],
+    config: Dict[str, str],
+    ambient: Dict[str, str],
+    work: Path,
+) -> Optional[str]:
+    """Refuse a dangerous global `uploadpack.packObjectsHook` on a local upload-pack.
+
+    Git ignores this key in the repository being fetched. A client `git -c`
+    is not the protected config either. The hook is the system and global
+    files only. A plain local clone, `--local`, `--shared`, and `ls-remote`
+    do not start upload-pack. `file://`, `clone --no-local`, and fetch or
+    pull of a local path do. The last of `--local` and `--no-local` wins.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    hook = ambient.get("uploadpack.packobjectshook", "").strip()
+    if not hook or not is_dangerous_command(hook):
+        return None
+    if _serves_local_upload_pack(words, config, work):
+        return "git 的包钩子会执行高危命令，已拒绝执行"
+    return None
+
+
+def _serves_local_upload_pack(
+    words: Sequence[str], config: Dict[str, str], work: Path
+) -> bool:
+    from tiancode.tools.hidden_exec import (
+        _flag_present,
+        _git_args,
+        _git_subcommand,
+        _local_transport,
+        _repository_and_override,
+    )
+
+    sub = _git_subcommand(words)
+    args = _git_args(words)
+    if sub == "clone":
+        return _clone_uses_upload_pack(args)
+    if sub not in {"fetch", "pull"}:
+        return False
+    if sub == "fetch" and _flag_present(args, frozenset({"--all"})):
+        urls = [
+            value.strip()
+            for key, value in config.items()
+            if key.startswith("remote.") and key.endswith(".url") and value.strip()
+        ]
+        return any(_local_transport(url) for url in urls)
+    remote, explicit, _override = _repository_and_override(args, sub)
+    if explicit:
+        return _local_transport(explicit)
+    name = remote or _upstream_remote(config, work) or "origin"
+    url = _config_remote_url(config, name)
+    return bool(url) and _local_transport(url)
+
+
+def _clone_uses_upload_pack(args: Sequence[str]) -> bool:
+    """True when clone of a local path goes through upload-pack.
+
+    `file://` always does. A path does only with `--no-local`, and only when
+    that flag is later than `--local` or `--shared`.
+    """
+    from tiancode.tools.hidden_exec import _local_transport
+
+    _checkout, _configs, positionals = _clone_checkout_and_config(args)
+    if not positionals:
+        return False
+    url = positionals[0].strip()
+    if url.lower().startswith("file://"):
+        return True
+    if not _local_transport(url):
+        return False
+    mode = ""
+    for word in args:
+        if word == "--":
+            break
+        name = word.split("=", 1)[0]
+        if name in {"--local", "--shared", "-l", "-s"}:
+            mode = "copy"
+        elif name == "--no-local":
+            mode = "protocol"
+    return mode == "protocol"
+
+
 def _looks_like_refspec(token: str) -> bool:
     return ":" in token and "://" not in token and not token.startswith((".", "/"))
 
@@ -2648,6 +2740,8 @@ def _cmake_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
 
     if any(word.split("=", 1)[0] == "--build" for word in words[1:]):
         return _cmake_build_reason(words, cwd, root)
+    if any(word.split("=", 1)[0] == "--install" for word in words[1:]):
+        return _cmake_install_reason(words, cwd, root)
     paths, error = _cmake_files(words, cwd, root)
     if error:
         return error
@@ -2727,6 +2821,19 @@ _CMAKE_TARGET_KEYS = frozenset({
     "COMMAND_EXPAND_LISTS", "SOURCES",
 })
 _CMAKE_DEFAULT_TARGETS = frozenset({"all", "ALL_BUILD"})
+_CXX_SOURCES = (".cpp", ".cc", ".cxx", ".C", ".c++")
+_CMAKE_C_CHECKS = (
+    "CMAKE_C_CLANG_TIDY",
+    "CMAKE_C_CPPCHECK",
+    "CMAKE_C_INCLUDE_WHAT_YOU_USE",
+    "CMAKE_C_CPPLINT",
+)
+_CMAKE_CXX_CHECKS = (
+    "CMAKE_CXX_CLANG_TIDY",
+    "CMAKE_CXX_CPPCHECK",
+    "CMAKE_CXX_INCLUDE_WHAT_YOU_USE",
+    "CMAKE_CXX_CPPLINT",
+)
 
 
 def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
@@ -2740,6 +2847,9 @@ def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional
     compiled. `CMAKE_C_LINKER_LAUNCHER` runs when such an executable is
     linked. A static library compiles and does not use the link launcher.
     A custom target that does not compile does not run either launcher.
+    The same is true of the C++ launchers and of clang-tidy, cppcheck,
+    include-what-you-use, and cpplint for the language that is compiled.
+    `--target install` runs `cmake_install.cmake`. The default build does not.
     """
     from tiancode.tools.execution import is_dangerous_command
 
@@ -2776,14 +2886,39 @@ def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional
         rendered = " ".join(argv)
         if rendered and is_dangerous_command(rendered):
             return "CMake 构建会执行高危命令，已拒绝执行"
-    launcher = _cmake_cache_value(cache, "CMAKE_C_COMPILER_LAUNCHER")
-    linker = _cmake_cache_value(cache, "CMAKE_C_LINKER_LAUNCHER")
-    if launcher or linker:
-        compiles, links = _cmake_c_build(text, targets)
+    languages = (
+        (
+            "C",
+            (".c",),
+            "CMAKE_C_COMPILER_LAUNCHER",
+            "CMAKE_C_LINKER_LAUNCHER",
+            _CMAKE_C_CHECKS,
+        ),
+        (
+            "C++",
+            _CXX_SOURCES,
+            "CMAKE_CXX_COMPILER_LAUNCHER",
+            "CMAKE_CXX_LINKER_LAUNCHER",
+            _CMAKE_CXX_CHECKS,
+        ),
+    )
+    for label, suffixes, launch_key, link_key, checks in languages:
+        launcher = _cmake_cache_value(cache, launch_key)
+        linker = _cmake_cache_value(cache, link_key)
+        tools = [_cmake_cache_value(cache, key) for key in checks]
+        if not launcher and not linker and not any(tools):
+            continue
+        compiles, links = _cmake_lang_build(text, targets, suffixes)
         if compiles and launcher and is_dangerous_command(launcher):
-            return "CMake 的 C 编译启动器会执行高危命令，已拒绝执行"
+            return f"CMake 的 {label} 编译启动器会执行高危命令，已拒绝执行"
         if links and linker and is_dangerous_command(linker):
-            return "CMake 的 C 链接启动器会执行高危命令，已拒绝执行"
+            return f"CMake 的 {label} 链接启动器会执行高危命令，已拒绝执行"
+        if compiles:
+            for tool in tools:
+                if tool and is_dangerous_command(tool):
+                    return f"CMake 的 {label} 代码检查命令会执行高危命令，已拒绝执行"
+    if "install" in targets:
+        return _generated_install_reason(build_path, root)
     return None
 
 
@@ -2797,10 +2932,12 @@ def _cmake_cache_value(cache: str, key: str) -> str:
     return ""
 
 
-def _cmake_c_targets(cleaned: str) -> List[Tuple[str, str, bool]]:
-    """`(name, kind, excluded)` for targets whose arguments include a `.c` file.
+def _cmake_c_targets(
+    cleaned: str, suffixes: Sequence[str] = (".c",)
+) -> List[Tuple[str, str, bool]]:
+    """`(name, kind, excluded)` for targets that compile one of `suffixes`.
 
-    `kind` is `executable` or `library`. A `.C` file is C++ and is not one.
+    `kind` is `executable` or `library`. A `.C` file is C++ and is not `.c`.
     """
     found: List[Tuple[str, str, bool]] = []
     for kind, pattern in (
@@ -2816,7 +2953,8 @@ def _cmake_c_targets(cleaned: str) -> List[Tuple[str, str, bool]]:
                 continue
             rest = tokens[1:]
             compiles = any(
-                token.endswith(".c") and not token.startswith("$")
+                not token.startswith("$")
+                and any(token.endswith(suffix) for suffix in suffixes)
                 for token in rest
             )
             if not compiles:
@@ -2826,24 +2964,151 @@ def _cmake_c_targets(cleaned: str) -> List[Tuple[str, str, bool]]:
     return found
 
 
-def _cmake_c_build(text: str, targets: Sequence[str]) -> Tuple[bool, bool]:
-    """Whether this build compiles a `.c` file, and whether it links an executable.
+def _cmake_lang_build(
+    text: str, targets: Sequence[str], suffixes: Sequence[str]
+) -> Tuple[bool, bool]:
+    """Whether this build compiles one of `suffixes`, and whether it links an executable.
 
     The default build skips `EXCLUDE_FROM_ALL`. A named `--target` is only
-    that target. A custom target is neither.
+    that target. A custom target is neither. A static library compiles and
+    does not link.
     """
     cleaned = _strip_cmake_comments(text)
     default = not targets or all(name in _CMAKE_DEFAULT_TARGETS for name in targets)
     named = set() if default else set(targets)
     compiles = False
     links = False
-    for name, kind, excluded in _cmake_c_targets(cleaned):
+    for name, kind, excluded in _cmake_c_targets(cleaned, suffixes):
         if not (name in named or (default and not excluded)):
             continue
         compiles = True
         if kind == "executable":
             links = True
     return compiles, links
+
+
+def _cmake_c_build(text: str, targets: Sequence[str]) -> Tuple[bool, bool]:
+    """Whether this build compiles a `.c` file, and whether it links an executable."""
+    return _cmake_lang_build(text, targets, (".c",))
+
+
+def _cmake_install_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+    """`cmake --install <dir>` runs that build's `cmake_install.cmake`."""
+    directory = ""
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name == "--install":
+            if eq:
+                directory = value
+            elif index + 1 < len(words) and not words[index + 1].startswith("-"):
+                directory = words[index + 1]
+            else:
+                return "CMake 安装目录无法确认，已拒绝执行"
+            break
+        index += 1
+    if not directory:
+        return "CMake 安装目录无法确认，已拒绝执行"
+    build_path = _resolve(cwd, directory)
+    if build_path.is_symlink() or not _within(root, build_path):
+        return "CMake 安装目录越出工作区或是符号链接，已拒绝执行"
+    return _generated_install_reason(build_path, root)
+
+
+def _cpack_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+    """`cpack` runs the same install script as `cmake --install`.
+
+    `--help` and `--version` do not. `--config` names `CPackConfig.cmake`;
+    the install script is beside it. A directory with no install script has
+    nothing to run.
+    """
+    if any(
+        word.split("=", 1)[0] in {"-h", "--help", "--version", "-version"}
+        for word in words[1:]
+    ):
+        return None
+    config = ""
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name == "--config":
+            if eq:
+                config = value
+            elif index + 1 < len(words):
+                config = words[index + 1]
+            break
+        index += 1
+    build_path = _resolve(cwd, config).parent if config else cwd
+    if build_path.is_symlink() or not _within(root, build_path):
+        return "CMake 安装目录越出工作区或是符号链接，已拒绝执行"
+    return _generated_install_reason(build_path, root)
+
+
+def _generated_install_reason(build_path: Path, root: Path) -> Optional[str]:
+    script = build_path / "cmake_install.cmake"
+    if not script.exists() and not script.is_symlink():
+        return None
+    return _install_script_reason(script, root, set())
+
+
+def _install_script_reason(path: Path, root: Path, seen: set) -> Optional[str]:
+    """Refuse a dangerous `execute_process` in a generated install script.
+
+    `install(CODE)` is written into `cmake_install.cmake`. `install(SCRIPT)`
+    becomes `include()` of that file. A `$` path is left alone. The walk is
+    bounded.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    if len(seen) > 16:
+        return "CMake 安装脚本过多，无法确认每一条命令，已拒绝执行"
+    key = os.path.normpath(str(path))
+    if key in seen:
+        return None
+    seen.add(key)
+    if path.is_symlink():
+        return "CMake 安装脚本是符号链接，已拒绝执行"
+    text, error = _read_trusted(path)
+    if error == "link":
+        return "CMake 安装脚本是符号链接，已拒绝执行"
+    if error or text is None:
+        # `cpack` is often run from the build directory. `install(SCRIPT)`
+        # then names a file in the source tree, which is outside that
+        # directory. A missing or unreadable file there is not a command.
+        # A file inside the build directory that cannot be read is refused.
+        if _within(root, path):
+            return "CMake 安装脚本无法作为普通文件读取，已拒绝执行"
+        return None
+    for argv in _cmake_execute_commands(text):
+        rendered = " ".join(argv)
+        if rendered and is_dangerous_command(rendered):
+            return "CMake 安装会执行高危命令，已拒绝执行"
+    for included in _cmake_include_paths(text):
+        if not included.strip() or "$" in included:
+            continue
+        target = Path(included)
+        if not target.is_absolute():
+            target = path.parent / included
+        reason = _install_script_reason(target, root, seen)
+        if reason:
+            return reason
+    return None
+
+
+def _cmake_include_paths(text: str) -> List[str]:
+    """Literal paths in `include(...)`. Comments are skipped."""
+    cleaned = _strip_cmake_comments(text)
+    found: List[str] = []
+    for match in re.finditer(r"\binclude\s*\(", cleaned, re.IGNORECASE):
+        body = _balanced(cleaned, match.end())
+        if body is None:
+            continue
+        tokens = _cmake_tokens(body)
+        if tokens:
+            found.append(tokens[0])
+    return found
 
 
 def _cmake_build_args(words: Sequence[str]) -> Tuple[str, List[str], Optional[str]]:
