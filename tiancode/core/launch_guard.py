@@ -2,13 +2,16 @@
 
 `git status` and `cmake -E echo` stay allowed. The checks below read the
 file the tool would execute: a git config or hook, a `//go:generate` line,
-a Go environment file's `GOFLAGS`, a CMake `execute_process`, a Cargo
-`rustc-wrapper` or `runner` (including `RUSTC_WRAPPER`), a `PERL5OPT` module
-under a relative `-I`, a `PERL5DB` string, a Python `sitecustomize` on
-`PYTHONPATH`, a `CTestTestfile.cmake` `add_test`, an ssh config `Match exec`
-or `ProxyCommand`, and a `gcc`/`g++`/`clang` program selected by `-B` or
-`COMPILER_PATH`. A symlink is not followed. This is not a language parser,
-and it does not start the tool to ask it.
+a Go environment file's `GOFLAGS`, a CMake `execute_process` (including a
+toolchain or project include), a Cargo `rustc-wrapper` or `runner`
+(including `RUSTC_WRAPPER`), a `PERL5OPT` module under a relative `-I`, a
+`PERL5DB` string, a Python `sitecustomize` on `PYTHONPATH`, a
+`CTestTestfile.cmake` `add_test`, an ssh config `Match exec` or
+`ProxyCommand`, a `gcc`/`g++`/`clang` program selected by `-B`,
+`COMPILER_PATH`, `@file`, `CCC_OVERRIDE_OPTIONS`, `clang --config`,
+`-fuse-ld=`, or `--ld-path=`, an npm/pnpm/yarn `script-shell`, and an Ansible
+playbook task or executable inventory script. A symlink is not followed.
+This is not a language parser, and it does not start the tool to ask it.
 """
 
 from __future__ import annotations
@@ -56,7 +59,8 @@ _EXPORTED_ENV = frozenset({
     "GIT_EXTERNAL_DIFF", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "EDITOR",
     "GIT_ASKPASS", "PERL5DB", "PERL5OPT", "PYTHONPATH",
     "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "GOFLAGS", "GOENV",
-    "COMPILER_PATH",
+    "COMPILER_PATH", "CCC_OVERRIDE_OPTIONS", "npm_config_script_shell",
+    "ANSIBLE_INVENTORY", "ANSIBLE_CONFIG",
 })
 _WRAPPER_VALUE = re.compile(
     r"build\.rustc-wrapper\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|(\S+))",
@@ -150,7 +154,7 @@ def _reason_for(
         return _cargo_reason(words, cwd, root, assignments, parent)
     kind = _compiler_kind(program)
     if kind:
-        return _compiler_prefix_reason(kind, words, assignments, cwd, root, parent)
+        return _compiler_launch_reason(kind, words, assignments, cwd, root, parent)
     if program == "perl":
         return _perl_reason(words, assignments, cwd, root, parent)
     if program in {"python", "python2", "python3"} or program.startswith("python3."):
@@ -159,6 +163,10 @@ def _reason_for(
         return _ctest_reason(words, cwd, root)
     if program in {"ssh", "scp", "sftp"}:
         return _ssh_reason(words, cwd, root)
+    if program in {"npm", "pnpm", "yarn"}:
+        return _script_shell_reason(program, words, assignments, cwd, root, parent)
+    if program in {"ansible", "ansible-playbook", "ansible-inventory"}:
+        return _ansible_reason(program, words, assignments, cwd, root, parent)
     return None
 
 
@@ -1964,6 +1972,9 @@ def _cmake_files(
         raw_paths = [(raw, False) for raw in scripts]
     else:
         raw_paths = [(raw, False) for raw in preloads]
+        # A configure reads the toolchain and the project-include files.
+        # `cmake -P` does not. The last `-D` or `--toolchain` wins.
+        raw_paths.extend((raw, False) for raw in _cmake_configure_files(words))
         raw_paths.append((source or (positionals[0] if positionals else "."), True))
     paths: List[Path] = []
     for raw, is_source in raw_paths:
@@ -2387,6 +2398,1293 @@ def _placed_under(root: Path, path: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _cmake_configure_files(words: Sequence[str]) -> List[str]:
+    """Toolchain and project-include files a configure actually reads.
+
+    `cmake -P` does not reach these. `--toolchain` and `-D CMAKE_TOOLCHAIN_FILE`
+    both ran `execute_process`, and so did `CMAKE_PROJECT_INCLUDE`,
+    `CMAKE_PROJECT_INCLUDE_BEFORE`, and `CMAKE_PROJECT_TOP_LEVEL_INCLUDES`.
+    The last assignment of each name wins. A list is split on `;`.
+    """
+    chosen: Dict[str, str] = {}
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name in {"--toolchain"}:
+            payload = value if eq else ""
+            if not eq and index + 1 < len(words):
+                payload = words[index + 1]
+                index += 1
+            if payload:
+                chosen["CMAKE_TOOLCHAIN_FILE"] = payload
+            index += 1
+            continue
+        if name == "-D" or name.startswith("-D"):
+            raw = value if name == "-D" and eq else ""
+            if name == "-D" and not eq and index + 1 < len(words):
+                raw = words[index + 1]
+                index += 1
+            elif name.startswith("-D") and name != "-D":
+                raw = name[2:] + (("=" + value) if eq else "")
+            key, sep, payload = raw.partition("=")
+            key = key.split(":", 1)[0].strip()
+            if sep and key in {
+                "CMAKE_TOOLCHAIN_FILE",
+                "CMAKE_PROJECT_INCLUDE",
+                "CMAKE_PROJECT_INCLUDE_BEFORE",
+                "CMAKE_PROJECT_TOP_LEVEL_INCLUDES",
+            }:
+                chosen[key] = payload
+            index += 1
+            continue
+        index += 1
+    found: List[str] = []
+    for key in (
+        "CMAKE_TOOLCHAIN_FILE",
+        "CMAKE_PROJECT_INCLUDE",
+        "CMAKE_PROJECT_INCLUDE_BEFORE",
+        "CMAKE_PROJECT_TOP_LEVEL_INCLUDES",
+    ):
+        raw = chosen.get(key, "")
+        for part in raw.split(";"):
+            if part.strip():
+                found.append(part.strip())
+    return found
+
+
+def _response_words(text: str) -> List[str]:
+    """Arguments in a compiler response file.
+
+    This is libiberty `buildargv`: backslash escapes the next character,
+    including inside quotes, and the backslash itself is not kept. `#` is
+    not a comment. A response file whose first line was `# comment` still
+    ran the `-wrapper` on the next line.
+    """
+    words: List[str] = []
+    buf: List[str] = []
+    squote = False
+    dquote = False
+    escaped = False
+    started = False
+
+    def finish() -> None:
+        nonlocal started
+        if started:
+            words.append("".join(buf))
+            buf.clear()
+            started = False
+
+    for char in text:
+        if escaped:
+            buf.append(char)
+            started = True
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            started = True
+            continue
+        if squote:
+            if char == "'":
+                squote = False
+            else:
+                buf.append(char)
+            started = True
+            continue
+        if dquote:
+            if char == '"':
+                dquote = False
+            else:
+                buf.append(char)
+            started = True
+            continue
+        if char.isspace():
+            finish()
+            continue
+        if char == "'":
+            squote = True
+            started = True
+            continue
+        if char == '"':
+            dquote = True
+            started = True
+            continue
+        buf.append(char)
+        started = True
+    if escaped:
+        buf.append("\\")
+    finish()
+    return words
+
+
+def _strip_hash_comment(line: str) -> str:
+    """Drop a `#` comment that is outside quotes."""
+    quote = ""
+    kept: List[str] = []
+    for char in line:
+        if quote:
+            kept.append(char)
+            if char == quote:
+                quote = ""
+            continue
+        if char in "'\"":
+            quote = char
+            kept.append(char)
+            continue
+        if char == "#":
+            break
+        kept.append(char)
+    return "".join(kept)
+
+
+def _unquote_config(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def _read_command_file(path: Path, root: Path, label: str) -> Tuple[Optional[str], Optional[str]]:
+    """`(text, error message)`. A missing file is `(None, None)`.
+
+    A symlink is refused wherever it sits, because the tool would follow it
+    and this check will not. A file outside the workspace is read when it is
+    a regular file, and ignored when it cannot be read.
+    """
+    if not path.exists() and not path.is_symlink():
+        return None, None
+    placed = _placed_under(root, path)
+    text, err = _read_trusted(path)
+    if err == "link":
+        return None, f"{label}是符号链接，已拒绝执行"
+    if err == "too-large":
+        return None, f"{label}过大，无法确认，已拒绝执行"
+    if err or text is None:
+        if placed:
+            return None, f"{label}无法作为普通文件读取，已拒绝执行"
+        return None, None
+    return text, None
+
+
+def _expand_at_files(
+    words: Sequence[str], cwd: Path, root: Path, *, depth: int = 0, seen: Optional[set] = None,
+) -> Tuple[List[str], Optional[str]]:
+    """Expand `@file` the way gcc and clang do, relative to `cwd`.
+
+    A nested `@inner` is also relative to the working directory, not to the
+    file that mentioned it. A missing file stays as a literal argument: gcc
+    then reports it as an input and does not run a wrapper.
+    """
+    if seen is None:
+        seen = set()
+    if depth > 8:
+        return [], "编译器响应文件层数过多，已拒绝执行"
+    expanded: List[str] = []
+    for word in words:
+        if not word.startswith("@") or word.startswith("@@") or len(word) < 2:
+            expanded.append(word)
+            continue
+        path = _resolve(cwd, word[1:])
+        key = os.path.normpath(str(path))
+        if key in seen:
+            return [], "编译器响应文件互相引用，已拒绝执行"
+        text, err = _read_command_file(path, root, "编译器响应文件")
+        if err:
+            return [], err
+        if text is None:
+            expanded.append(word)
+            continue
+        seen.add(key)
+        nested, err = _expand_at_files(
+            _response_words(text), cwd, root, depth=depth + 1, seen=seen,
+        )
+        seen.discard(key)
+        if err:
+            return [], err
+        expanded.extend(nested)
+    return expanded, None
+
+
+def _ccc_substitution(edit: str) -> Optional[Tuple[str, str]]:
+    """`(pattern, replacement)` for a `s/pattern/replacement/` edit."""
+    if not edit.startswith("s/") or not edit.endswith("/"):
+        return None
+    body = edit[2:-1]
+    pattern: List[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\" and index + 1 < len(body):
+            pattern.append(body[index + 1])
+            index += 2
+            continue
+        if char == "/":
+            return "".join(pattern), _unescape_slashes(body[index + 1 :])
+        pattern.append(char)
+        index += 1
+    return None
+
+
+def _unescape_slashes(text: str) -> str:
+    kept: List[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] == "\\" and index + 1 < len(text):
+            kept.append(text[index + 1])
+            index += 2
+            continue
+        kept.append(text[index])
+        index += 1
+    return "".join(kept)
+
+
+def _apply_ccc(words: Sequence[str], override: str) -> List[str]:
+    """Apply clang's `CCC_OVERRIDE_OPTIONS` edits.
+
+    A leading `#` only hides clang's own debug line. `^arg` inserts after
+    argv0, `+arg` appends, `xARG` deletes an exact argument, `XARG` also
+    deletes the following one, `O2` drops `-O`/`-W` flags and appends `-O2`,
+    and `s/old/new/` replaces the first match in each later argument.
+    Spaces separate edits. Quotes are not special.
+    """
+    text = override[1:] if override.startswith("#") else override
+    if not text:
+        return list(words)
+    args = list(words)
+    for edit in text.split(" "):
+        if not edit:
+            continue
+        kind = edit[0]
+        payload = edit[1:]
+        if kind == "^":
+            args.insert(1, payload)
+            continue
+        if kind == "+":
+            args.append(payload)
+            continue
+        if kind == "s":
+            parts = _ccc_substitution(edit)
+            if parts is None:
+                continue
+            pattern, replacement = parts
+            try:
+                compiled = re.compile(pattern)
+            except re.error:
+                continue
+            for index in range(1, len(args)):
+                args[index] = compiled.sub(lambda _match: replacement, args[index], count=1)
+            continue
+        if kind in {"x", "X"}:
+            index = 1
+            while index < len(args):
+                if args[index] != payload:
+                    index += 1
+                    continue
+                del args[index]
+                if kind == "X" and index < len(args):
+                    del args[index]
+            continue
+        if kind == "O":
+            index = 1
+            while index < len(args):
+                arg = args[index]
+                if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1 and arg[1] in {"O", "W"}:
+                    del args[index]
+                    continue
+                index += 1
+            if payload:
+                args.append("-O" + payload)
+    return args
+
+
+def _clang_config_words(text: str) -> List[str]:
+    """Arguments in a clang config file. `#` comments are removed first.
+
+    A config whose only `-B` sat in a `#` comment did not run `ld`.
+    """
+    lines = [_strip_hash_comment(line) for line in text.splitlines()]
+    return _response_words("\n".join(lines))
+
+
+def _load_clang_config(
+    raw: str,
+    cwd: Path,
+    root: Path,
+    *,
+    depth: int,
+    seen: set,
+) -> Tuple[List[str], List[str], List[str], Optional[str]]:
+    """Arguments from one clang `--config` file, including its `@` includes.
+
+    An `@name` inside the file is another config next to that file, not a
+    response file in the working directory. Only the `=` form of `--ld-path`
+    and `-fuse-ld` runs; a split flag is an unknown argument and is ignored.
+    """
+    if depth > 8:
+        return [], [], [], "clang 配置文件层数过多，已拒绝执行"
+    path = _resolve(cwd, raw)
+    key = os.path.normpath(str(path))
+    if key in seen:
+        return [], [], [], "clang 配置文件互相引用，已拒绝执行"
+    text, err = _read_command_file(path, root, "clang 配置文件")
+    if err:
+        return [], [], [], err
+    if text is None:
+        return [], [], [], None
+    seen.add(key)
+    words = _clang_config_words(text)
+    folder = path.parent
+    expanded: List[str] = []
+    ld_paths: List[str] = []
+    fuses: List[str] = []
+    for word in words:
+        if word.startswith("@") and not word.startswith("@@") and len(word) > 1:
+            nested, nested_ld, nested_fuse, err = _load_clang_config(
+                word[1:], folder, root, depth=depth + 1, seen=seen,
+            )
+            if err:
+                return [], [], [], err
+            expanded.extend(nested)
+            ld_paths.extend(nested_ld)
+            fuses.extend(nested_fuse)
+            continue
+        expanded.append(word)
+        name, eq, value = word.partition("=")
+        if not eq:
+            continue
+        if name == "--ld-path":
+            ld_paths.append(value)
+        elif name == "-fuse-ld":
+            fuses.append(value)
+    seen.discard(key)
+    return expanded, ld_paths, fuses, None
+
+
+def _apply_clang_configs(
+    words: Sequence[str], cwd: Path, root: Path, *, depth: int = 0,
+) -> Tuple[List[str], List[str], List[str], Optional[str]]:
+    """Splice `--config` files into the argument list. The later file wins."""
+    if depth > 8:
+        return [], [], [], "clang 配置文件层数过多，已拒绝执行"
+    expanded: List[str] = []
+    ld_paths: List[str] = []
+    fuses: List[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name != "--config":
+            expanded.append(word)
+            index += 1
+            continue
+        if eq:
+            raw = value
+            index += 1
+        elif index + 1 < len(words):
+            raw = words[index + 1]
+            index += 2
+        else:
+            return [], [], [], "clang 配置文件路径无法确认，已拒绝执行"
+        loaded, loaded_ld, loaded_fuse, err = _load_clang_config(raw, cwd, root, depth=0, seen=set())
+        if err:
+            return [], [], [], err
+        nested, nested_ld, nested_fuse, err = _apply_clang_configs(loaded, cwd, root, depth=depth + 1)
+        if err:
+            return [], [], [], err
+        expanded.extend(nested)
+        ld_paths.extend(loaded_ld)
+        ld_paths.extend(nested_ld)
+        fuses.extend(loaded_fuse)
+        fuses.extend(nested_fuse)
+    return expanded, ld_paths, fuses, None
+
+
+def _program_text_reason(raw: str, cwd: Path, root: Path, what: str) -> Optional[str]:
+    """Refuse when this program string, or a workspace script it names, is dangerous."""
+    from tiancode.tools.execution import is_dangerous_command
+
+    text = raw.strip()
+    if not text:
+        return None
+    if is_dangerous_command(text):
+        return f"{what}会执行高危命令，已拒绝执行"
+    path = _resolve(cwd, text.split()[0])
+    if not path.exists() and not path.is_symlink():
+        return None
+    # A non-executable file is not exec'd. A symlink is refused instead of followed.
+    if not path.is_symlink() and not _executable(path):
+        return None
+    try:
+        with path.open("rb") as handle:
+            if b"\x00" in handle.read(1024):
+                return None
+    except OSError:
+        pass
+    body, err = _read_command_file(path, root, what)
+    if err:
+        return err
+    if body and _text_runs_danger(body):
+        return f"{what}会执行高危命令，已拒绝执行"
+    return None
+
+
+def _last_attached(words: Sequence[str], name: str) -> Optional[str]:
+    """The last `name=value` on this argv. A flag without `=` is not a value.
+
+    Clang rejects `-fuse-ld path` and `--ld-path path`. The `=` form runs.
+    None means the flag was absent. An empty value was present.
+    """
+    found: Optional[str] = None
+    for word in words[1:]:
+        key, eq, value = word.partition("=")
+        if key == name and eq:
+            found = value
+    return found
+
+
+def _compiler_launch_reason(
+    kind: str,
+    words: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
+    """Hidden compiler options after `@file`, clang config, and `CCC_OVERRIDE_OPTIONS`.
+
+    Response files are expanded first. Clang then applies `CCC_OVERRIDE_OPTIONS`,
+    which was proved to delete a `-c` that came from `@file` and not a `-c`
+    that came from `--config`. `--config` is read after that. `--ld-path=`
+    is the linker when it is set, including from the command line, and it
+    wins over `-fuse-ld=`. A command-line value wins over the config file.
+    Either runs only when clang is linking.
+    """
+    from tiancode.tools.hidden_exec import _compiler_wrappers, _env_override
+
+    expanded, err = _expand_at_files(words, cwd, root)
+    if err:
+        return err
+    if kind == "clang":
+        override = _env_override("CCC_OVERRIDE_OPTIONS", assignments, parent)
+        if override:
+            expanded = _apply_ccc(expanded, override)
+            expanded, err = _expand_at_files(expanded, cwd, root)
+            if err:
+                return err
+        cli_ld = _last_attached(expanded, "--ld-path")
+        cli_fuse = _last_attached(expanded, "-fuse-ld")
+        expanded, config_ld, config_fuse, err = _apply_clang_configs(expanded, cwd, root)
+        if err:
+            return err
+    else:
+        cli_ld = None
+        cli_fuse = None
+        config_ld = []
+        config_fuse = []
+    if kind != "clang":
+        for extra in _compiler_wrappers(expanded):
+            reason = _program_text_reason(extra, cwd, root, "编译器的 -wrapper")
+            if reason:
+                return reason
+    prefix = _compiler_prefix_reason(kind, expanded, assignments, cwd, root, parent)
+    if prefix:
+        return prefix
+    if kind != "clang":
+        return None
+    query, mode, _prefixes, has_input = _compiler_scan(expanded)
+    if query or not has_input or mode != "link":
+        return None
+    # `--ld-path=` is the linker whenever it is set. `-fuse-ld=` runs only
+    # when no `--ld-path=` was set. The command line wins over `--config`.
+    ld_path = cli_ld if cli_ld is not None else (config_ld[-1] if config_ld else None)
+    fuse = cli_fuse if cli_fuse is not None else (config_fuse[-1] if config_fuse else None)
+    chosen = ld_path if ld_path is not None else fuse
+    if chosen is None:
+        return None
+    return _program_text_reason(chosen, cwd, root, "编译器的链接器")
+
+
+def _script_present(scripts: Dict[str, object], name: str) -> bool:
+    body = scripts.get(name)
+    return isinstance(body, str) and bool(body.strip())
+
+
+def _package_runs_named_scripts(base: Path, names: Sequence[str]) -> Tuple[bool, Optional[str]]:
+    """Whether any of these package.json scripts will actually start.
+
+    `npm test` with no `test` script exits before `pretest`. An install
+    lifecycle runs whichever of its scripts exist, so any one of them counts.
+    """
+    text, err = _read_trusted(base / "package.json")
+    if err == "link":
+        return False, "package.json 是符号链接，已拒绝执行"
+    if err:
+        return False, "package.json 无法作为普通文件读取，已拒绝执行"
+    if text is None:
+        return False, None
+    try:
+        import json
+
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return False, None
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if not isinstance(scripts, dict):
+        return False, None
+    if (
+        len(names) == 3
+        and names[0] == f"pre{names[1]}"
+        and names[2] == f"post{names[1]}"
+    ):
+        return _script_present(scripts, names[1]), None
+    return any(_script_present(scripts, name) for name in names), None
+
+
+def _npmrc_script_shell(text: str) -> Tuple[bool, str]:
+    seen = False
+    found = ""
+    for raw in text.splitlines():
+        line = _strip_hash_comment(raw).strip()
+        if not line or line.startswith(";"):
+            continue
+        name, sep, value = line.partition("=")
+        if sep and name.strip().lower() == "script-shell":
+            seen = True
+            found = _unquote_config(value)
+    return seen, found
+
+
+def _yarnrc_script_shell(text: str) -> Tuple[bool, str]:
+    """Yarn 1's `script-shell <path>` line. `--script-shell` in this file did not run."""
+    seen = False
+    found = ""
+    for raw in text.splitlines():
+        line = _strip_hash_comment(raw).strip()
+        if not line or line.startswith("--"):
+            continue
+        if not line.startswith("script-shell"):
+            continue
+        rest = line[len("script-shell") :]
+        if rest[:1] not in {"", " ", "\t", "="}:
+            continue
+        if rest[:1] == "=":
+            rest = rest[1:]
+        seen = True
+        found = _unquote_config(rest)
+    return seen, found
+
+
+def _rc_script_shell(path: Path, kind: str) -> Tuple[Optional[str], Optional[str]]:
+    """`(value, error)`. None value means the file does not set `script-shell`."""
+    if not path.exists() and not path.is_symlink():
+        return None, None
+    text, err = _read_trusted(path)
+    if err == "link":
+        return None, f"{path.name} 是符号链接，已拒绝执行"
+    if err or text is None:
+        return None, f"{path.name} 无法作为普通文件读取，已拒绝执行"
+    seen, value = _yarnrc_script_shell(text) if kind == "yarn" else _npmrc_script_shell(text)
+    if not seen:
+        return None, None
+    return value, None
+
+
+def _manager_script_shell(
+    program: str, words: Sequence[str], assignments: Sequence[str], parent: Dict[str, str],
+) -> Optional[str]:
+    """The shell flag or environment value, when this command sets one.
+
+    npm accepts `--script-shell` after the script name. pnpm only accepts it
+    before the subcommand, including `--config.script-shell`. An empty string
+    is a value the command set.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    args = list(words[1:])
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            break
+        name, eq, value = word.partition("=")
+        if name == "--script-shell" or (program == "pnpm" and name == "--config.script-shell"):
+            if eq:
+                return value
+            if index + 1 < len(args):
+                return args[index + 1]
+            return ""
+        if program == "pnpm" and not word.startswith("-"):
+            break
+        index += 1
+    if program == "yarn":
+        return None
+    # An empty environment value does not turn the shell off. `.npmrc` still runs.
+    # An empty command-line flag does turn it off, and that already returned above.
+    env = _env_override("npm_config_script_shell", assignments, parent)
+    return env or None
+
+
+def _script_shell_reason(
+    program: str,
+    words: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
+    """Refuse `script-shell` when a package script would actually run under it.
+
+    Yarn reads `.yarnrc` ahead of `npm_config_script_shell`, and that variable
+    ahead of `.npmrc`. npm and pnpm do the opposite: the flag, then the
+    variable, then `.npmrc` in the package directory. A parent `.npmrc` is
+    not read. `npm --version` and an install with no lifecycle scripts do
+    not run the shell.
+    """
+    from tiancode.tools.execution import _parse_package_scripts
+
+    parsed = _parse_package_scripts(" ".join(words))
+    if parsed is None:
+        return None
+    prefix, unscoped, names = parsed
+    if unscoped or not names or names == ["*"]:
+        return None
+    if prefix == "":
+        return "包脚本命令的 --prefix/--cwd 无法确认仍在工作区内，已拒绝执行"
+    base = cwd if prefix is None else _resolve(cwd, prefix)
+    if not _within(root, base):
+        return "包脚本命令的 --prefix/--cwd 越出工作区，已拒绝执行"
+    runs, err = _package_runs_named_scripts(base, names)
+    if err:
+        return err
+    if not runs:
+        return None
+    chosen = _manager_script_shell(program, words, assignments, parent)
+    if program == "yarn" and chosen is None:
+        yarn_value, yarn_err = _rc_script_shell(base / ".yarnrc", "yarn")
+        if yarn_err:
+            return yarn_err
+        if yarn_value:
+            chosen = yarn_value
+        else:
+            from tiancode.tools.hidden_exec import _env_override
+
+            # A blank `script-shell` line does not stick. The environment still runs.
+            env = _env_override("npm_config_script_shell", assignments, parent)
+            if env:
+                chosen = env
+    if chosen is None:
+        file_value, file_err = _rc_script_shell(base / ".npmrc", "npm")
+        if file_err:
+            return file_err
+        chosen = file_value
+    if chosen is None:
+        return None
+    return _program_text_reason(chosen, base, root, "包管理器的 script-shell")
+
+
+_ANSIBLE_VALUES = frozenset({
+    "-i", "--inventory", "-e", "--extra-vars", "-t", "--tags", "--skip-tags",
+    "-l", "--limit", "-f", "--forks", "--vault-password-file", "--vault-id",
+    "-M", "--module-path", "-c", "--connection", "-u", "--user",
+    "--start-at-task", "--private-key", "--timeout", "-T",
+    "--become-method", "--become-user", "--ssh-common-args", "--ssh-extra-args",
+    "--sftp-extra-args", "--scp-extra-args", "-k", "-K",
+})
+_ANSIBLE_SKIP_TASKS = frozenset({
+    "--syntax-check", "--list-tasks", "--list-tags", "--list-hosts", "--check", "-C",
+})
+_ANSIBLE_MODULES = frozenset({"command", "shell", "raw", "script"})
+
+
+def _ansible_entries(raw: str) -> List[str]:
+    """Inventory files from a command-line `-i` value.
+
+    Any comma makes `-i` a host list. `ansible-playbook -i env.sh,` and
+    `-i cfg.sh,env.sh` ran neither script, and they did not fall back to
+    ansible.cfg.
+    """
+    text = raw.strip().strip("'\"")
+    if not text or "," in text:
+        return []
+    return [text]
+
+
+def _env_inventory_paths(raw: str) -> List[str]:
+    """File sources named by `ANSIBLE_INVENTORY`. Empty pieces are not files."""
+    return [part.strip().strip("'\"") for part in raw.split(",") if part.strip().strip("'\"")]
+
+
+def _ansible_cli(words: Sequence[str]) -> Tuple[Optional[List[str]], List[str], bool, bool]:
+    """`(inventory or None, playbooks, skip tasks, help only)`.
+
+    None inventory means the command did not pass `-i`. `--syntax-check`,
+    `--list-*`, and `--check` do not run tasks. They still load inventory.
+    """
+    inventory: List[str] = []
+    saw_inventory = False
+    playbooks: List[str] = []
+    skip = False
+    help_only = False
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            playbooks.extend(words[index + 1 :])
+            break
+        if word in {"--help", "-h", "--version"}:
+            help_only = True
+            index += 1
+            continue
+        if word in _ANSIBLE_SKIP_TASKS:
+            skip = True
+            index += 1
+            continue
+        name, eq, value = word.partition("=")
+        if name in {"-i", "--inventory"}:
+            saw_inventory = True
+            if eq:
+                payload = value
+                index += 1
+            elif index + 1 < len(words):
+                payload = words[index + 1]
+                index += 2
+            else:
+                payload = ""
+                index += 1
+            inventory.extend(_ansible_entries(payload))
+            continue
+        if word.startswith("-") and word != "-":
+            index += 1
+            if not eq and name in _ANSIBLE_VALUES and index < len(words) and not words[index].startswith("-"):
+                index += 1
+            continue
+        playbooks.append(word)
+        index += 1
+    return (inventory if saw_inventory else None), playbooks, skip, help_only
+
+
+def _ansible_cfg_path(
+    assignments: Sequence[str], parent: Dict[str, str], cwd: Path, root: Path,
+) -> Tuple[Optional[Path], Optional[str]]:
+    from tiancode.tools.hidden_exec import _env_override
+
+    raw = _env_override("ANSIBLE_CONFIG", assignments, parent)
+    # An empty value or a missing file does not hide ansible.cfg.
+    if raw and raw.strip():
+        path = _resolve(cwd, raw.strip())
+        if path.exists() or path.is_symlink():
+            return path, None
+    current = cwd
+    while True:
+        candidate = current / "ansible.cfg"
+        if candidate.exists() or candidate.is_symlink():
+            return candidate, None
+        if current == root or current.parent == current:
+            return None, None
+        try:
+            current.relative_to(root)
+        except ValueError:
+            return None, None
+        parent_dir = current.parent
+        try:
+            parent_dir.relative_to(root)
+        except ValueError:
+            return None, None
+        current = parent_dir
+
+
+def _ansible_cfg_inventory(path: Path, root: Path) -> Tuple[List[str], Optional[str]]:
+    import configparser
+
+    text, err = _read_command_file(path, root, "Ansible 配置")
+    if err:
+        return [], err
+    if text is None:
+        return [], None
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return [], "Ansible 配置无法解析，已拒绝执行"
+    if not parser.has_option("defaults", "inventory"):
+        return [], None
+    return _ansible_entries(parser.get("defaults", "inventory")), None
+
+
+def _inventory_sources(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    parent: Dict[str, str],
+    cwd: Path,
+    root: Path,
+) -> Tuple[List[str], Optional[str]]:
+    """CLI `-i` replaces every other inventory. A real env value does too.
+
+    `ANSIBLE_INVENTORY=a.sh` left the cfg script unrun. A comma-separated list
+    without a trailing comma did the same and ran each named file.
+    A trailing comma still ran ansible.cfg, the named files, and other
+    executable scripts in the working directory. An empty
+    `ANSIBLE_INVENTORY` or a missing `ANSIBLE_CONFIG` still read ansible.cfg.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    cli, _playbooks, _skip, help_only = _ansible_cli(words)
+    if help_only:
+        return [], None
+    if cli is not None:
+        return cli, None
+    sources: List[str] = []
+    use_cfg = True
+    env = _env_override("ANSIBLE_INVENTORY", assignments, parent)
+    if env:
+        use_cfg = env.strip().endswith(",")
+        sources.extend(_env_inventory_paths(env))
+        if use_cfg:
+            sources.append(".")
+    if not use_cfg:
+        return sources, None
+    cfg, err = _ansible_cfg_path(assignments, parent, cwd, root)
+    if err:
+        return [], err
+    if cfg is not None:
+        found, err = _ansible_cfg_inventory(cfg, root)
+        if err:
+            return [], err
+        sources.extend(found)
+    return sources, None
+
+
+def _inventory_file_reason(path: Path, root: Path, depth: int = 0) -> Optional[str]:
+    """An executable inventory file is a script. A directory runs the scripts under it.
+
+    Nested directories run too. A non-executable file, including an ini inventory,
+    is not executed.
+    """
+    if depth > 8:
+        return "Ansible 清单目录层数过多，已拒绝执行"
+    if path.is_symlink():
+        return "Ansible 清单脚本是符号链接，已拒绝执行"
+    from tiancode.core.path_safety import is_shared_hardlink
+
+    if is_shared_hardlink(path):
+        return "Ansible 清单脚本是硬链接，已拒绝执行"
+    if path.is_dir():
+        try:
+            entries = sorted(path.iterdir())
+        except OSError:
+            return "Ansible 清单目录无法读取，已拒绝执行"
+        if len(entries) > 64:
+            return "Ansible 清单目录条目过多，已拒绝执行"
+        for child in entries:
+            if child.is_symlink() or is_shared_hardlink(child):
+                if _executable(child):
+                    return "Ansible 清单脚本是符号链接，已拒绝执行"
+                continue
+            if child.is_dir() or (child.is_file() and _executable(child)):
+                reason = _inventory_file_reason(child, root, depth + 1)
+                if reason:
+                    return reason
+        return None
+    if not path.is_file() or not _executable(path):
+        return None
+    body, err = _read_command_file(path, root, "Ansible 清单脚本")
+    if err:
+        return err
+    if body and _text_runs_danger(body):
+        return "Ansible 清单脚本会执行高危命令，已拒绝执行"
+    return None
+
+
+def _ansible_module(key: str) -> str:
+    return key.split(".")[-1].lower()
+
+
+def _when_off(node: dict) -> bool:
+    return node.get("when") is False
+
+
+def _task_can_notify(task: dict) -> bool:
+    """Whether this task notifies handlers.
+
+    `changed_when: false` does not. A plain `debug` task does not either.
+    `debug` with `changed_when: true` does, and so does `copy` or `command`.
+    """
+    if task.get("changed_when") is False:
+        return False
+    leaves = [
+        _ansible_module(key)
+        for key in task
+        if isinstance(key, str)
+    ]
+    if "debug" in leaves and not any(leaf in _ANSIBLE_MODULES for leaf in leaves):
+        return "changed_when" in task
+    return True
+
+
+def _notify_names(node: dict) -> List[str]:
+    raw = node.get("notify")
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    if isinstance(raw, list):
+        return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _module_strings(module: str, value: object) -> List[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
+        if module == "script":
+            return [item for item in value if item.strip()]
+        return [" ".join(value)]
+    if isinstance(value, dict):
+        command = value.get("cmd")
+        if isinstance(command, str) and command.strip():
+            return [command.strip()]
+        argv = value.get("argv")
+        if isinstance(argv, list) and argv and all(isinstance(item, str) for item in argv):
+            return [" ".join(argv)]
+        raw = value.get("_raw_params")
+        if isinstance(raw, str) and raw.strip():
+            return [raw.strip()]
+        file_name = value.get("file") or value.get("cmd")
+        if module == "script" and isinstance(file_name, str) and file_name.strip():
+            return [file_name.strip()]
+    return []
+
+
+def _handler_labels(task: dict) -> List[str]:
+    """Names and listen topics a handler answers. A notify matches either."""
+    labels: List[str] = []
+    name = task.get("name")
+    if isinstance(name, str) and name.strip():
+        labels.append(name.strip())
+    listen = task.get("listen")
+    if isinstance(listen, str) and listen.strip():
+        labels.append(listen.strip())
+    elif isinstance(listen, list):
+        labels.extend(item.strip() for item in listen if isinstance(item, str) and item.strip())
+    return labels
+
+
+def _follow_ansible_file(
+    raw: str,
+    base: Path,
+    root: Path,
+    commands: List[Tuple[str, str, Path]],
+    notifies: List[str],
+    handler_defs: List[Tuple[List[str], str, str, Path]],
+    *,
+    depth: int,
+    seen: set,
+    check_mode: bool,
+    handlers_only: bool = False,
+) -> Optional[str]:
+    if not raw.strip() or "{{" in raw:
+        return None
+    path = raw if Path(raw).is_absolute() else base / raw
+    if path.is_symlink():
+        return "Ansible 任务文件是符号链接，已拒绝执行"
+    if not path.exists():
+        return None
+    if not _within(root, path):
+        return "Ansible 任务文件越出工作区，已拒绝执行"
+    return _read_ansible_tasks(
+        path, root, commands, notifies, handler_defs,
+        depth=depth, seen=seen, check_mode=check_mode, handlers_only=handlers_only,
+    )
+
+
+def _role_name(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("name", "role"):
+            raw = value.get(key)
+            if isinstance(raw, str):
+                return raw.strip()
+    return ""
+
+
+def _walk_role(
+    name: str,
+    base: Path,
+    root: Path,
+    commands: List[Tuple[str, str, Path]],
+    notifies: List[str],
+    handler_defs: List[Tuple[List[str], str, str, Path]],
+    *,
+    depth: int,
+    seen: set,
+    check_mode: bool,
+) -> Optional[str]:
+    if not name or "{{" in name or "/" in name or name.startswith("."):
+        return None
+    role = base / "roles" / name
+    for folder in ("tasks", "handlers"):
+        err = _read_ansible_tasks(
+            role / folder / "main.yml",
+            root,
+            commands,
+            notifies,
+            handler_defs,
+            depth=depth,
+            seen=seen,
+            check_mode=check_mode,
+            handlers_only=(folder == "handlers"),
+        )
+        if err:
+            return err
+    return None
+
+
+def _walk_task_list(
+    tasks: object,
+    base: Path,
+    root: Path,
+    commands: List[Tuple[str, str, Path]],
+    notifies: List[str],
+    handler_defs: List[Tuple[List[str], str, str, Path]],
+    *,
+    depth: int,
+    seen: set,
+    check_mode: bool,
+    handlers_only: bool,
+) -> Optional[str]:
+    if not isinstance(tasks, list):
+        return None
+    for task in tasks:
+        if not isinstance(task, dict) or _when_off(task):
+            continue
+        for key in ("include_tasks", "import_tasks", "include", "import_playbook"):
+            if key not in task:
+                continue
+            raw = task.get(key)
+            if isinstance(raw, dict):
+                raw = raw.get("file") or raw.get("name")
+            if isinstance(raw, str):
+                err = _follow_ansible_file(
+                    raw, base, root, commands, notifies, handler_defs,
+                    depth=depth + 1, seen=seen, check_mode=check_mode, handlers_only=handlers_only,
+                )
+                if err:
+                    return err
+        for key in ("include_role", "import_role"):
+            if key in task:
+                err = _walk_role(
+                    _role_name(task.get(key)), base, root, commands, notifies, handler_defs,
+                    depth=depth + 1, seen=seen, check_mode=check_mode,
+                )
+                if err:
+                    return err
+        for key in ("block", "rescue", "always"):
+            if key in task:
+                err = _walk_task_list(
+                    task.get(key), base, root, commands, notifies, handler_defs,
+                    depth=depth + 1, seen=seen, check_mode=check_mode, handlers_only=handlers_only,
+                )
+                if err:
+                    return err
+        shell_task = False
+        for key, value in task.items():
+            if not isinstance(key, str):
+                continue
+            module = _ansible_module(key)
+            if module not in _ANSIBLE_MODULES:
+                continue
+            shell_task = True
+            if check_mode or handlers_only:
+                continue
+            for text in _module_strings(module, value):
+                commands.append((module, text, base))
+        if shell_task and check_mode:
+            continue
+        if not handlers_only:
+            if _task_can_notify(task):
+                notifies.extend(_notify_names(task))
+            continue
+        if check_mode:
+            continue
+        labels = _handler_labels(task)
+        if not labels:
+            continue
+        for key, value in task.items():
+            if isinstance(key, str) and _ansible_module(key) in _ANSIBLE_MODULES:
+                module = _ansible_module(key)
+                for text in _module_strings(module, value):
+                    handler_defs.append((labels, module, text, base))
+    return None
+
+
+def _read_ansible_tasks(
+    path: Path,
+    root: Path,
+    commands: List[Tuple[str, str, Path]],
+    notifies: List[str],
+    handler_defs: List[Tuple[List[str], str, str, Path]],
+    *,
+    depth: int,
+    seen: set,
+    check_mode: bool,
+    handlers_only: bool = False,
+) -> Optional[str]:
+    if depth > 8:
+        return "Ansible 任务文件层数过多，已拒绝执行"
+    key = os.path.normpath(str(path))
+    if key in seen:
+        return None
+    if not path.exists() and not path.is_symlink():
+        return None
+    text, err = _read_command_file(path, root, "Ansible 任务文件")
+    if err:
+        return err
+    if text is None:
+        return None
+    seen.add(key)
+    try:
+        import yaml
+
+        documents = list(yaml.safe_load_all(text))
+    except Exception:
+        seen.discard(key)
+        return _ansible_line_reason(text)
+    base = path.parent
+    for doc in documents:
+        nodes = doc if isinstance(doc, list) else [doc]
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            imported = node.get("import_playbook")
+            if isinstance(imported, str):
+                err = _follow_ansible_file(
+                    imported, base, root, commands, notifies, handler_defs,
+                    depth=depth + 1, seen=seen, check_mode=check_mode,
+                )
+                if err:
+                    return err
+                continue
+            roles = node.get("roles")
+            if isinstance(roles, list):
+                for role in roles:
+                    if isinstance(role, dict) and _when_off(role):
+                        continue
+                    err = _walk_role(
+                        _role_name(role), base, root, commands, notifies, handler_defs,
+                        depth=depth + 1, seen=seen, check_mode=check_mode,
+                    )
+                    if err:
+                        return err
+            for key_name in ("pre_tasks", "tasks", "post_tasks"):
+                err = _walk_task_list(
+                    node.get(key_name), base, root, commands, notifies, handler_defs,
+                    depth=depth + 1, seen=seen, check_mode=check_mode, handlers_only=False,
+                )
+                if err:
+                    return err
+            err = _walk_task_list(
+                node.get("handlers"), base, root, commands, notifies, handler_defs,
+                depth=depth + 1, seen=seen, check_mode=check_mode, handlers_only=True,
+            )
+            if err:
+                return err
+            if handlers_only or "hosts" not in node:
+                err = _walk_task_list(
+                    [node], base, root, commands, notifies, handler_defs,
+                    depth=depth + 1, seen=seen, check_mode=check_mode, handlers_only=handlers_only,
+                )
+                if err:
+                    return err
+    return None
+
+
+def _ansible_line_reason(text: str) -> Optional[str]:
+    """A playbook PyYAML cannot load still hides `shell:` on its own line."""
+    from tiancode.tools.execution import is_dangerous_command
+
+    pattern = re.compile(
+        r"(?i)^\s*-?\s*(?:[\w.]+\.)?(command|shell|raw|script)\s*:\s*(.+?)\s*$"
+    )
+    for line in text.splitlines():
+        match = pattern.match(_strip_hash_comment(line).strip())
+        if match and is_dangerous_command(match.group(2).strip()):
+            return "Ansible playbook 含高危命令，已拒绝执行"
+    return None
+
+
+def _ansible_command_reason(commands: Sequence[Tuple[str, str, Path]], root: Path) -> Optional[str]:
+    from tiancode.tools.execution import is_dangerous_command
+
+    for module, text, base in commands:
+        if module == "script":
+            if is_dangerous_command(text):
+                return "Ansible playbook 含高危命令，已拒绝执行"
+            if "{{" in text:
+                continue
+            path = Path(text)
+            if not path.is_absolute():
+                path = base / text
+            body, err = _read_command_file(path, root, "Ansible 脚本")
+            if err:
+                return err
+            if body and _text_runs_danger(body):
+                return "Ansible playbook 含高危命令，已拒绝执行"
+            continue
+        if is_dangerous_command(text):
+            return "Ansible playbook 含高危命令，已拒绝执行"
+    return None
+
+
+def _ansible_reason(
+    program: str,
+    words: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
+    """Playbook tasks and executable inventory scripts.
+
+    `ansible -a` is already scanned from the command text. A playbook
+    `command`/`shell`/`raw`/`script`, a notified handler, an included task
+    file, and a role task are not. `--syntax-check`, `--list-*`, and
+    `--check` do not run those tasks. An inventory script still runs for
+    them, including `ANSIBLE_INVENTORY` and `ansible.cfg`.
+    """
+    sources, err = _inventory_sources(words, assignments, parent, cwd, root)
+    if err:
+        return err
+    for raw in sources:
+        path = _resolve(cwd, raw)
+        reason = _inventory_file_reason(path, root)
+        if reason:
+            return reason
+    if program != "ansible-playbook":
+        return None
+    _cli, playbooks, skip, help_only = _ansible_cli(words)
+    if help_only or skip or not playbooks:
+        return None
+    check_mode = False
+    for playbook in playbooks:
+        path = _resolve(cwd, playbook)
+        commands: List[Tuple[str, str, Path]] = []
+        notifies: List[str] = []
+        handler_defs: List[Tuple[List[str], str, str, Path]] = []
+        err = _read_ansible_tasks(
+            path, root, commands, notifies, handler_defs,
+            depth=0, seen=set(), check_mode=check_mode,
+        )
+        if err:
+            return err
+        for labels, module, text, base in handler_defs:
+            if any(label in notifies for label in labels):
+                commands.append((module, text, base))
+        reason = _ansible_command_reason(commands, root)
+        if reason:
+            return reason
+    return None
 
 
 def _compiler_prefix_reason(
