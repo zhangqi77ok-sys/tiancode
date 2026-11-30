@@ -1954,6 +1954,11 @@ def test_hooks_receive_fsmonitor_and_editors(tmp_path: Path) -> None:
     proved = _git(repo, ["add", "a.txt"])
     assert marker.exists(), proved.stderr
     marker.unlink()
+    # A clean index is not rewritten, so `git status` skips the hook. A newer
+    # mtime makes status refresh the index and run `post-index-change`.
+    tracked = repo / "a.txt"
+    stat_now = tracked.stat()
+    os.utime(tracked, (stat_now.st_atime, stat_now.st_mtime + 5))
     proved = _git(repo, ["status"])
     assert marker.exists(), proved.stderr
     marker.unlink()
