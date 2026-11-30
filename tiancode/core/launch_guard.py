@@ -6,7 +6,9 @@ a Go environment file's `GOFLAGS`, a CMake `execute_process` (including a
 toolchain or project include), a Cargo `rustc-wrapper` or `runner`
 (including `RUSTC_WRAPPER`), a `PERL5OPT` module under a relative `-I`, a
 `PERL5DB` string, a Python `sitecustomize` on `PYTHONPATH`, a
-`CTestTestfile.cmake` `add_test`, an ssh config `Match exec` or
+`CTestTestfile.cmake` `add_test`, a `ctest -S` / `ctest --script`
+dashboard script's `execute_process` (including an `include()` of
+another file in the workspace), an ssh config `Match exec` or
 `ProxyCommand`, a `gcc`/`g++`/`clang` program selected by `-B`,
 `COMPILER_PATH`, `@file`, `CCC_OVERRIDE_OPTIONS`, `clang --config`,
 `-fuse-ld=`, or `--ld-path=` (and `cc` / `c++` when that name is a symlink
@@ -5921,18 +5923,117 @@ def _python_startup_file(path: Path, label: str) -> Optional[str]:
     return None
 
 
-def _ctest_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
-    """Commands in `CTestTestfile.cmake`. `-N` lists tests and does not run them.
+# Double quotes are stripped. Single quotes stay in the filename, so that form
+# does not load the file named inside them.
+_CTEST_INCLUDE = re.compile(
+    r"""(?i)\binclude\s*\(\s*(?:"([^"]*)"|([A-Za-z0-9_./+-]+))"""
+)
+_CTEST_STDIN = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
+_CTEST_INCLUDE_WORDS = frozenset({"OPTIONAL", "RESULT_VARIABLE", "NO_POLICY_SCOPE"})
 
-    ctest on this machine runs the second `add_test` argument as the program,
-    including a cmake bracket argument. `add_test(NAME t COMMAND touch)`
-    therefore tries to execute `t`, not `touch`. `subdirs()` pulls in another
-    file inside the workspace.
+
+def _ctest_flag(words: Sequence[str], names: frozenset) -> bool:
+    return any(word.split("=", 1)[0] in names for word in words[1:])
+
+
+def _ctest_dashboard_scripts(words: Sequence[str]) -> List[str]:
+    """Script paths `-S` and `--script` will run.
+
+    `--show-only` does not cancel the script, before or after `-S`.
+    `ctest -S file,src` uses the file before the comma. `--script=file` and a
+    glued `-Sfile` did not run anything.
+    """
+    scripts: List[str] = []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word in {"-S", "--script"} and index + 1 < len(words):
+            raw = words[index + 1].split(",", 1)[0].strip().strip("'\"")
+            if raw:
+                scripts.append(raw)
+            index += 2
+            continue
+        index += 1
+    return scripts
+
+
+def _ctest_dashboard_reason(
+    words: Sequence[str], cwd: Path, root: Path
+) -> Optional[str]:
+    """`execute_process` in a `ctest -S` / `--script` file, and its includes.
+
+    Double quotes around an include path are stripped. Single quotes stay in
+    the name, so that form is not followed. An include outside the workspace
+    is not followed. The script named on the command is refused when it
+    itself leaves the workspace. `/dev/stdin` is not read: it was not proved
+    to run.
     """
     from tiancode.tools.execution import is_dangerous_command
 
-    skipped = {"-N", "--show-only", "--help", "-help", "--version", "-version"}
-    if any(word.split("=", 1)[0] in skipped for word in words[1:]):
+    named = _ctest_dashboard_scripts(words)
+    if not named:
+        return None
+    pending: List[Tuple[Path, str, bool]] = [(cwd, raw, True) for raw in named]
+    seen: set = set()
+    while pending and len(seen) < 8:
+        base, raw, top = pending.pop()
+        if (
+            raw in _CTEST_STDIN
+            or raw.startswith("/dev/fd/")
+            or raw.startswith("/proc/self/fd/")
+        ):
+            continue
+        path = _resolve(base, raw)
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if path.is_symlink():
+            return "CTest 脚本是符号链接，已拒绝执行"
+        if not path.exists():
+            continue
+        if not _within(root, path):
+            if top:
+                return "CTest 脚本越出工作区，已拒绝执行"
+            continue
+        text, error = _read_trusted(path)
+        if error == "link":
+            return "CTest 脚本是符号链接，已拒绝执行"
+        if error or text is None:
+            return "CTest 脚本无法作为普通文件读取，已拒绝执行"
+        for argv in _cmake_execute_commands(text):
+            rendered = " ".join(_cmake_expand(part) for part in argv)
+            if rendered.strip() and is_dangerous_command(rendered):
+                return "CTest 的脚本会执行高危命令，已拒绝执行"
+        for match in _CTEST_INCLUDE.finditer(_strip_cmake_comments(text)):
+            include = next((group for group in match.groups() if group), "")
+            if not include or "$" in include or include in _CTEST_INCLUDE_WORDS:
+                continue
+            pending.append((path.parent, include, False))
+    return None
+
+
+def _ctest_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+    """Commands in `CTestTestfile.cmake`, and `execute_process` in a dashboard script.
+
+    `-N` lists tests and does not run them. It still runs a `-S` script.
+    `--version` does not run a script. `--show-only` skips `add_test`, and it
+    does not skip a `-S` script on either side of the flag.
+    ctest on this machine runs the second `add_test` argument as the program,
+    including a cmake bracket argument. `add_test(NAME t COMMAND touch)`
+    therefore tries to execute `t`, not `touch`. `subdirs()` pulls in another
+    file inside the workspace. `ctest -S` and `ctest --script` run
+    `execute_process`, and `include()` of a workspace file, with or without
+    double quotes. Single quotes stay in the filename and do not load it.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    if _ctest_flag(words, {"--help", "-help", "--version", "-version"}):
+        return None
+    reason = _ctest_dashboard_reason(words, cwd, root)
+    if reason:
+        return reason
+    if _ctest_flag(words, {"-N", "--show-only"}):
         return None
     pending = [cwd / "CTestTestfile.cmake"]
     seen: set = set()

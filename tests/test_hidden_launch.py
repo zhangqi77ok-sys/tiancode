@@ -3031,14 +3031,13 @@ def test_goenv_file_supplies_toolexec(tmp_path: Path, monkeypatch) -> None:
     (module / "go.mod").write_text("module example.com/p\n\ngo 1.22\n", encoding="utf-8")
     (module / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
     wrap = tmp_path / "wrap.sh"
-    wrap.write_text("#!/bin/sh\ntouch ran\nexit 0\n", encoding="utf-8")
+    wrap.write_text("#!/bin/sh\ntouch proved\nexit 0\n", encoding="utf-8")
     wrap.chmod(0o755)
     env_file = tmp_path / "go.env"
     env_file.write_text(f"GOFLAGS=-toolexec={wrap}\n", encoding="utf-8")
     quiet = {"GOSUMDB": "off", "GOPROXY": "off", "GO111MODULE": "on", "GOFLAGS": "", "GOENV": str(env_file)}
     proved = _run(["go", "build", "-o", "out"], module, env=quiet, timeout=60)
-    assert (module / "ran").exists(), proved.stderr
-    (module / "ran").unlink()
+    assert (module / "proved").exists(), proved.stderr
     env_file.write_text("GOFLAGS=-toolexec=sudo\n", encoding="utf-8")
     _blocked(f"GOENV={env_file} go build -o out", module)
     env_file.write_text('GOFLAGS="-toolexec=chmod 777 /"\n', encoding="utf-8")
@@ -6622,3 +6621,94 @@ def test_cmake_configure_and_build_run_the_language_compiler(tmp_path: Path) -> 
     assert launch_block_reason("cmake --build cached --target hello", src) is not None
     assert launch_block_reason("cmake --build cached --target noise", src) is None
     assert launch_block_reason("cmake -E echo ok", src) is None
+
+
+def test_ctest_script_runs_execute_process(tmp_path: Path) -> None:
+    """`ctest -S` and `ctest --script` run `execute_process` before any dashboard error.
+
+    `include()` of a workspace file runs too, including double quotes. A
+    single-quoted name is looked up with the quotes still in it, so it does
+    not load that file.     `-N` does not run `add_test`, but it still runs `-S`. `--show-only` skips
+    `add_test` and still runs `-S`, before or after the flag. `--script=file`
+    did not run.
+    """
+    import shutil
+
+    if shutil.which("ctest") is None:
+        return
+    marker = tmp_path / "ran"
+    script = tmp_path / "s.cmake"
+    other = tmp_path / "other.cmake"
+
+    def body(command: str) -> str:
+        return f"execute_process(COMMAND {command})\n"
+
+    script.write_text(body(f"touch {marker}"), encoding="utf-8")
+    proved = _run(["ctest", "-S", "s.cmake"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(["ctest", "--script", "s.cmake"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(["ctest", "-S", "s.cmake,."], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    other.write_text(body(f"touch {marker}"), encoding="utf-8")
+    script.write_text("include(other.cmake)\n", encoding="utf-8")
+    proved = _run(["ctest", "-S", "s.cmake"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    nested = tmp_path / "nested.cmake"
+    nested.write_text(body(f"touch {marker}"), encoding="utf-8")
+    other.write_text("include(nested.cmake)\n", encoding="utf-8")
+    proved = _run(["ctest", "-S", "s.cmake"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    script.write_text('include("other.cmake")\n', encoding="utf-8")
+    other.write_text(body(f"touch {marker}"), encoding="utf-8")
+    proved = _run(["ctest", "-S", "s.cmake"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    script.write_text("include('other.cmake')\n", encoding="utf-8")
+    missed = _run(["ctest", "-S", "s.cmake"], tmp_path)
+    assert not marker.exists(), missed.stderr
+    script.write_text(body(f"touch {marker}"), encoding="utf-8")
+    missed = _run(["ctest", "--script=s.cmake"], tmp_path)
+    assert not marker.exists(), missed.stderr
+    proved = _run(["ctest", "-N", "-S", "s.cmake"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(["ctest", "-S", "s.cmake", "--show-only"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(["ctest", "--show-only", "-S", "s.cmake"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _run(["ctest", "--version", "-S", "s.cmake"], tmp_path)
+    assert not marker.exists(), missed.stderr
+
+    script.write_text(body("sudo reboot"), encoding="utf-8")
+    _blocked("ctest -S s.cmake", tmp_path)
+    _blocked("ctest -N -S s.cmake", tmp_path)
+    script.write_text(body("rm -rf /"), encoding="utf-8")
+    assert launch_block_reason("ctest --script s.cmake", tmp_path) is not None
+    script.write_text("include(other.cmake)\n", encoding="utf-8")
+    other.write_text(body("chmod 777 /"), encoding="utf-8")
+    assert launch_block_reason("ctest -S s.cmake", tmp_path) is not None
+    script.write_text(body("echo ok"), encoding="utf-8")
+    assert launch_block_reason("ctest -S s.cmake", tmp_path) is None
+    assert launch_block_reason("ctest -N -S s.cmake", tmp_path) is None
+    script.write_text(body("sudo reboot"), encoding="utf-8")
+    assert launch_block_reason("ctest -S s.cmake --show-only", tmp_path) is not None
+    script.write_text(body("echo ok"), encoding="utf-8")
+    assert launch_block_reason("ctest -S s.cmake --show-only", tmp_path) is None
+    assert launch_block_reason("ctest --version -S s.cmake", tmp_path) is None
+    assert launch_block_reason("ctest --script=s.cmake", tmp_path) is None
+    script.write_text('include("other.cmake")\n', encoding="utf-8")
+    other.write_text(body("sudo reboot"), encoding="utf-8")
+    assert launch_block_reason("ctest -S s.cmake", tmp_path) is not None
+    script.write_text("include('other.cmake')\n", encoding="utf-8")
+    assert launch_block_reason("ctest -S s.cmake", tmp_path) is None
+    script.write_text(body("sudo reboot"), encoding="utf-8")
+    assert launch_block_reason("ctest --show-only -S s.cmake", tmp_path) is not None
+    assert launch_block_reason("ctest -S s.cmake,.", tmp_path) is not None
