@@ -4269,3 +4269,550 @@ def test_cargo_linker_runs_only_when_linking(tmp_path: Path, monkeypatch) -> Non
     assert launch_block_reason("cargo bench --offline", pkg) is not None
     monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", "-C\x1fdebuginfo=0")
     assert launch_block_reason(f"RUSTFLAGS='-C linker={link}' cargo run --offline", pkg) is None
+
+
+def _git_env(home: Path, **extra: str) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in (
+        "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_WORK_TREE", "XDG_CONFIG_HOME",
+    ):
+        env.pop(key, None)
+    env.update({
+        "HOME": str(home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    })
+    env.update(extra)
+    # A runner may set XDG_CONFIG_HOME to its own home. Git then ignores
+    # $HOME/.config/git/config. Point it at the home this test created.
+    home_now = env.get("HOME", "")
+    env["XDG_CONFIG_HOME"] = str(Path(home_now) / ".config") if home_now else "/tmp/tiancode-no-xdg"
+    return env
+
+
+def _init_repo(repo: Path) -> None:
+    repo.mkdir()
+    assert _git(repo, ["init"]).returncode == 0
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    assert _git(repo, ["add", "a.txt"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "a"]).returncode == 0
+
+
+def test_git_global_config_alias_include_and_directory(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    home.mkdir()
+    marker = tmp_path / "ran"
+    script = tmp_path / "hit.sh"
+    _marker_script(script, marker, body="exit 0")
+    env = _git_env(home)
+    guard = f"HOME={home} GIT_CONFIG_NOSYSTEM=1"
+
+    (home / ".gitconfig").write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
+    proved = _run(["git", "status"], repo, env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (home / ".gitconfig").write_text("[core]\n\tfsmonitor = sudo reboot\n", encoding="utf-8")
+    assert launch_block_reason(f"{guard} git status", repo) is not None
+    (home / ".gitconfig").write_text("[core]\n\tfsmonitor = chmod 777 /\n", encoding="utf-8")
+    assert launch_block_reason(f"{guard} git status", repo) is not None
+    (home / ".gitconfig").write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
+    assert _git(repo, ["config", "core.fsmonitor", ""]).returncode == 0
+    missed = _run(["git", "status"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git status", repo) is None
+    assert _git(repo, ["config", "--unset", "core.fsmonitor"]).returncode == 0
+
+    silenced = _run(["git", "status"], repo, _git_env(home, GIT_CONFIG_GLOBAL="/dev/null"))
+    assert not marker.exists(), silenced.stderr
+    assert launch_block_reason(f"{guard} GIT_CONFIG_GLOBAL=/dev/null git status", repo) is None
+    emptied = _run(["git", "status"], repo, _git_env(home, GIT_CONFIG_GLOBAL=""))
+    assert not marker.exists(), emptied.stderr
+    assert launch_block_reason(f"{guard} GIT_CONFIG_GLOBAL= git status", repo) is None
+
+    xdg = home / ".config" / "git"
+    xdg.mkdir(parents=True)
+    (xdg / "config").write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
+    # Prove the XDG file by itself. A ~/.gitconfig that merely omits the key
+    # still loads XDG on Git 2.43 and does not on a newer git, so that mix is
+    # not the assertion.
+    (home / ".gitconfig").unlink()
+    proved = _run(["git", "status"], repo, env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (home / ".gitconfig").write_text("[core]\n\tfsmonitor = /bin/true\n", encoding="utf-8")
+    missed = _run(["git", "status"], repo, env)
+    assert not marker.exists(), missed.stderr
+    other = tmp_path / "home2"
+    other.mkdir()
+    (other / ".gitconfig").write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
+    proved = _run(["git", "status"], repo, _git_env(other))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    blank = _run(["git", "status"], repo, _git_env(other, HOME=""))
+    assert not marker.exists(), blank.stderr
+
+    system = tmp_path / "system.gitconfig"
+    system.write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
+    (other / ".gitconfig").write_text("[user]\n\tname = t\n", encoding="utf-8")
+    proved = _run(
+        ["git", "status"], repo, _git_env(other, GIT_CONFIG_NOSYSTEM="0", GIT_CONFIG_SYSTEM=str(system))
+    )
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    skipped = _run(
+        ["git", "status"], repo, _git_env(other, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=str(system))
+    )
+    assert not marker.exists(), skipped.stderr
+    still = _run(
+        ["git", "status"], repo, _git_env(other, GIT_CONFIG_NOSYSTEM="", GIT_CONFIG_SYSTEM=str(system))
+    )
+    assert marker.exists(), still.stderr
+    marker.unlink()
+    system.write_text("[core]\n\tfsmonitor = sudo reboot\n", encoding="utf-8")
+    assert launch_block_reason(
+        f"HOME={other} GIT_CONFIG_NOSYSTEM=0 GIT_CONFIG_SYSTEM={system} git status", repo
+    ) is not None
+    assert launch_block_reason(
+        f"HOME={other} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM={system} git status", repo
+    ) is None
+
+    included = tmp_path / "included.gitconfig"
+    included.write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
+    later = tmp_path / "later.gitconfig"
+    later.write_text("[core]\n\tfsmonitor = /bin/true\n", encoding="utf-8")
+    isolated = _git_env(home, GIT_CONFIG_GLOBAL="/dev/null")
+    proved = _run(["git", "-c", f"include.path={included}", "status"], repo, isolated)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    ordered = _run(
+        ["git", "-c", "core.fsmonitor=/bin/true", "-c", f"include.path={included}", "status"],
+        repo,
+        isolated,
+    )
+    assert marker.exists(), ordered.stderr
+    marker.unlink()
+    reversed_order = _run(
+        ["git", "-c", f"include.path={included}", "-c", "core.fsmonitor=/bin/true", "status"],
+        repo,
+        isolated,
+    )
+    assert not marker.exists(), reversed_order.stderr
+    last = _run(
+        ["git", "-c", f"include.path={later}", "-c", f"include.path={included}", "status"],
+        repo,
+        isolated,
+    )
+    assert marker.exists(), last.stderr
+    marker.unlink()
+    slot = _run(
+        ["git", "status"],
+        repo,
+        _git_env(
+            home,
+            GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0="include.path",
+            GIT_CONFIG_VALUE_0=str(included),
+        ),
+    )
+    assert marker.exists(), slot.stderr
+    marker.unlink()
+    proved = _run(["git", "-c", f"includeIf.gitdir:**.path={included}", "status"], repo, isolated)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    unmatched = _run(
+        ["git", "-c", "includeIf.gitdir:/no/such/dir/**.path=" + str(included), "status"],
+        repo,
+        isolated,
+    )
+    assert not marker.exists(), unmatched.stderr
+    relative = repo / "rel.gitconfig"
+    relative.write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
+    missed = _run(["git", "-c", "include.path=rel.gitconfig", "status"], repo, isolated)
+    assert not marker.exists(), missed.stderr
+    relative.write_text("[core]\n\tfsmonitor = sudo reboot\n", encoding="utf-8")
+    assert launch_block_reason(
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c include.path=rel.gitconfig status",
+        repo,
+    ) is None
+    included.write_text("[core]\n\tfsmonitor = rm -rf /\n", encoding="utf-8")
+    assert launch_block_reason(
+        f"GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c include.path={included} status",
+        repo,
+    ) is not None
+    assert launch_block_reason(
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "
+        "git -c include.path=/no/such.gitconfig -c core.fsmonitor=/bin/true status",
+        repo,
+    ) is None
+
+    assert _git(repo, ["config", "alias.st", "status"]).returncode == 0
+    assert _git(repo, ["config", "core.fsmonitor", str(script)]).returncode == 0
+    proved = _git(repo, ["st"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["config", "alias.lg", "log -1"]).returncode == 0
+    missed = _git(repo, ["lg"])
+    assert not marker.exists(), missed.stderr
+    assert _git(repo, ["config", "alias.a", "b"]).returncode == 0
+    assert _git(repo, ["config", "alias.b", "status"]).returncode == 0
+    proved = _git(repo, ["a"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["config", "core.fsmonitor", "sudo reboot"]).returncode == 0
+    assert launch_block_reason(
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git st", repo
+    ) is not None
+    assert launch_block_reason(
+        "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git lg", repo
+    ) is None
+    assert "别名" in (launch_block_reason(
+        "git -c alias.a=b -c alias.b=a a", repo
+    ) or "")
+    assert _git(repo, ["config", "--unset", "core.fsmonitor"]).returncode == 0
+
+    nested = repo / "sub"
+    nested.mkdir()
+    assert _git(repo, ["config", "core.fsmonitor", str(script)]).returncode == 0
+    proved = _run(["git", "-C", "sub", "status"], repo, isolated)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(["git", "-C", str(repo), "status"], tmp_path, isolated)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(
+        ["git", f"--git-dir={repo / '.git'}", f"--work-tree={repo}", "status"],
+        tmp_path,
+        isolated,
+    )
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(["git", "status"], repo, {**isolated, "GIT_DIR": ".git"})
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["config", "core.fsmonitor", "sudo reboot"]).returncode == 0
+    assert launch_block_reason(f"git -C {repo} status", tmp_path) is not None
+    assert launch_block_reason("git -C /tmp status", tmp_path) is not None
+    assert launch_block_reason("git --git-dir=/tmp/outside/.git status", tmp_path) is not None
+    assert launch_block_reason("git -C /tmp --version", tmp_path) is None
+    assert _git(repo, ["config", "--unset", "core.fsmonitor"]).returncode == 0
+    _hook(repo, "post-index-change", marker)
+    proved = _git(repo, ["st"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+
+
+def _ref_hook(repo: Path, name: str, marker: Path, *, bare: bool = False) -> Path:
+    path = (repo if bare else repo / ".git") / "hooks" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _marker_script(path, marker, body="exit 0")
+    return path
+
+
+def test_git_ref_hooks_bisect_and_proc_receive(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("b\n", encoding="utf-8")
+    assert _git(repo, ["commit", "-am", "b"]).returncode == 0
+    marker = tmp_path / "ran"
+    branch = _git(repo, ["branch", "--show-current"]).stdout.strip()
+    dest = tmp_path / "dest"
+    assert _git(repo, ["clone", "--bare", ".", str(dest)]).returncode == 0
+    assert _git(repo, ["remote", "add", "dest", str(dest)]).returncode == 0
+
+    def hit(args: list[str], name: str = "reference-transaction", *, bare: Path | None = None) -> None:
+        marker.unlink(missing_ok=True)
+        _ref_hook(bare or repo, name, marker, bare=bare is not None)
+        proved = _git(repo if bare is None else bare, args) if bare is not None else _git(repo, args)
+        assert marker.exists(), (args, proved.returncode, proved.stderr)
+
+    def miss(args: list[str], name: str = "reference-transaction") -> None:
+        marker.unlink(missing_ok=True)
+        _ref_hook(repo, name, marker)
+        proved = _git(repo, args)
+        assert not marker.exists(), (args, proved.returncode, proved.stderr, proved.stdout)
+
+    hit(["update-ref", "refs/heads/scratch", "HEAD"])
+    hit(["update-ref", "-d", "refs/heads/scratch"])
+    hit(["reset", "--soft", "HEAD"])
+    hit(["reset", "--hard", "HEAD"])
+    hit(["gc"])
+    miss(["gc", "--auto"])
+    hit(["pack-refs"])
+    miss(["pack-refs", "--dry-run"])
+    hit(["branch", "created"])
+    miss(["branch"])
+    miss(["branch", "-v"])
+    hit(["branch", "-d", "created"])
+    hit(["tag", "v1"])
+    miss(["tag"])
+    miss(["tag", "-l"])
+    hit(["tag", "-d", "v1"])
+    hit(["checkout", "-b", "feature"])
+    (repo / "feature.txt").write_text("f\n", encoding="utf-8")
+    assert _git(repo, ["add", "feature.txt"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "feature"]).returncode == 0
+    # An existing branch may or may not run reference-transaction, depending
+    # on the git version. The guard checks the hook either way.
+    assert _git(repo, ["checkout", branch]).returncode == 0
+    marker.unlink(missing_ok=True)
+    hit(["switch", "-c", "switched"])
+    assert _git(repo, ["switch", branch]).returncode == 0
+    marker.unlink(missing_ok=True)
+    hit(["notes", "add", "-m", "hello"])
+    hit(["notes", "append", "-m", "more"])
+    miss(["notes", "show"])
+    (repo / "a.txt").write_text("stashed\n", encoding="utf-8")
+    hit(["stash", "push", "-m", "wip"])
+    miss(["stash", "list"])
+    # Git 2.56 writes AUTO_MERGE during apply and runs this hook. Git 2.43 does not.
+    applied = _git(repo, ["stash", "apply"])
+    assert applied.returncode == 0, applied.stderr
+    marker.unlink(missing_ok=True)
+    assert _git(repo, ["restore", "a.txt"]).returncode == 0
+    hit(["stash", "drop"])
+    hit(["merge", "--ff-only", "feature"])
+    # Git 2.56 deletes AUTO_MERGE here and runs the hook. Git 2.43 does not.
+    assert _git(repo, ["merge", "--quit"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    hit(["rebase", "HEAD"])
+    miss(["rebase", "--abort"])
+    hit(["fetch", "dest"])
+    # Git 2.56 runs the hook for --dry-run. Git 2.43 does not.
+    assert _git(repo, ["fetch", "--dry-run", "dest"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    assert _git(repo, ["update-ref", "-d", f"refs/remotes/dest/{branch}"]).returncode == 0
+    hit(["fetch", "-n", "dest"])
+    hit(["pull", "dest", "HEAD"])
+    assert _git(repo, ["pull", "--dry-run", "dest", "HEAD"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    _ref_hook(repo, "reference-transaction", marker)
+    upstream = _git(repo, ["branch", "--set-upstream-to", f"dest/{branch}"])
+    assert upstream.returncode == 0, upstream.stderr
+    assert not marker.exists(), upstream.stderr
+    hit(["push", "dest", f"HEAD:refs/heads/{branch}"])
+    miss(["push", "--dry-run", "dest", f"HEAD:refs/heads/{branch}"])
+
+    marker.unlink(missing_ok=True)
+    _ref_hook(dest, "reference-transaction", marker, bare=True)
+    source_hook = repo / ".git" / "hooks" / "reference-transaction"
+    if source_hook.exists():
+        source_hook.unlink()
+    assert _git(repo, ["commit", "--allow-empty", "-m", "for-dest"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    proved = _git(repo, ["push", "dest", f"HEAD:refs/heads/{branch}"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(repo, ["push", "--dry-run", "dest", f"HEAD:refs/heads/{branch}"])
+    assert not marker.exists(), missed.stderr
+
+    ref_hook = dest / "hooks" / "reference-transaction"
+    if ref_hook.exists():
+        ref_hook.unlink()
+    _ref_hook(dest, "proc-receive", marker, bare=True)
+    assert _git(dest, ["config", "receive.procReceiveRefs", "refs/for/"]).returncode == 0
+    missed = _git(repo, ["push", "dest", f"HEAD:refs/heads/{branch}"])
+    assert not marker.exists(), missed.stderr
+    proved = _git(repo, ["push", "dest", "HEAD:refs/for/main"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (dest / "hooks" / "proc-receive").write_text("#!/bin/sh\nchmod 777 /\n", encoding="utf-8")
+    (dest / "hooks" / "proc-receive").chmod(0o755)
+    assert launch_block_reason(
+        f"git -C {repo} push dest HEAD:refs/for/main", tmp_path
+    ) is not None
+    assert launch_block_reason(
+        f"git -C {repo} push dest HEAD:refs/heads/{branch}", tmp_path
+    ) is None
+    (dest / "hooks" / "proc-receive").unlink()
+
+    (repo / ".git" / "hooks" / "reference-transaction").write_text("#!/bin/sh\nsudo reboot\n", encoding="utf-8")
+    (repo / ".git" / "hooks" / "reference-transaction").chmod(0o755)
+    assert launch_block_reason("git reset --soft HEAD", repo) is not None
+    assert launch_block_reason("git gc --auto", repo) is None
+    assert launch_block_reason("git branch", repo) is None
+    assert launch_block_reason("git tag -l", repo) is None
+    assert launch_block_reason(f"git checkout {branch}", repo) is not None
+    assert launch_block_reason(f"git switch {branch}", repo) is not None
+    assert launch_block_reason("git stash apply", repo) is not None
+    assert launch_block_reason("git stash list", repo) is None
+    assert launch_block_reason("git merge --quit", repo) is not None
+    assert launch_block_reason("git fetch --dry-run dest", repo) is not None
+    assert launch_block_reason("git pull --dry-run dest HEAD", repo) is not None
+    assert launch_block_reason("git push --dry-run dest HEAD", repo) is None
+    (repo / ".git" / "hooks" / "reference-transaction").unlink()
+
+    _ref_hook(repo, "post-index-change", marker)
+    (repo / "a.txt").write_text("index\n", encoding="utf-8")
+    assert _git(repo, ["add", "a.txt"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    hit_index = _git(repo, ["update-index", "--refresh"])
+    assert marker.exists(), hit_index.stderr
+    marker.unlink()
+    moved = _git(repo, ["mv", "a.txt", "b.txt"])
+    assert marker.exists(), moved.stderr
+    marker.unlink()
+    assert _git(repo, ["commit", "-m", "rename"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    removed = _git(repo, ["rm", "b.txt"])
+    assert marker.exists(), removed.stderr
+    marker.unlink()
+    (repo / "b.txt").write_text("back\n", encoding="utf-8")
+    assert _git(repo, ["add", "b.txt"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    restored = _git(repo, ["restore", "b.txt"])
+    assert marker.exists(), restored.stderr
+    marker.unlink()
+    missed = _git(repo, ["diff"])
+    assert not marker.exists(), missed.stderr
+    (repo / ".git" / "hooks" / "post-index-change").write_text("#!/bin/sh\nrm -rf /\n", encoding="utf-8")
+    (repo / ".git" / "hooks" / "post-index-change").chmod(0o755)
+    assert launch_block_reason("git mv b.txt a.txt", repo) is not None
+    assert launch_block_reason("git diff", repo) is None
+    (repo / ".git" / "hooks" / "post-index-change").unlink()
+    (repo / "a.txt").write_text("kept\n", encoding="utf-8")
+    assert _git(repo, ["add", "a.txt"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "kept"]).returncode == 0
+
+    _ref_hook(repo, "post-checkout", marker)
+    started = _git(repo, ["bisect", "start", "HEAD", "HEAD~3"])
+    assert marker.exists(), started.stderr
+    marker.unlink()
+    reset = _git(repo, ["bisect", "reset"])
+    assert marker.exists(), reset.stderr
+    marker.unlink()
+    logged = _git(repo, ["bisect", "log"])
+    assert not marker.exists(), logged.stderr
+    (repo / ".git" / "hooks" / "post-checkout").unlink()
+
+    _ref_hook(repo, "pre-commit", marker)
+    ran = _git(repo, ["hook", "run", "pre-commit"])
+    assert marker.exists(), ran.stderr
+    marker.unlink()
+    (repo / ".git" / "hooks" / "pre-commit").unlink()
+    absent = _git(repo, ["hook", "run", "pre-commit"])
+    assert not marker.exists(), absent.stderr
+    assert launch_block_reason("git hook run pre-commit", repo) is None
+
+
+def test_cargo_rustc_workspace_wrapper_and_rustdoc(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    for name in (
+        "RUSTC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "RUSTDOC", "CARGO_BUILD_RUSTDOC", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    pkg = tmp_path / "pkg"
+    _cargo_package(pkg)
+    home = tmp_path / "cargo-home"
+    home.mkdir()
+    marker = pkg / "ran"
+    real_rustc = shutil.which("rustc") or "rustc"
+    real_rustdoc = shutil.which("rustdoc") or "rustdoc"
+    rustc_wrap = pkg / "rustc.sh"
+    rustdoc_wrap = pkg / "rustdoc.sh"
+    _plant(rustc_wrap, f"#!/bin/sh\ntouch {marker}\nexec {real_rustc} \"$@\"\n")
+    _plant(rustdoc_wrap, f"#!/bin/sh\ntouch {marker}\nexec {real_rustdoc} \"$@\"\n")
+    cargo_dir = pkg / ".cargo"
+    cargo_dir.mkdir()
+    cargo_env = {"CARGO_HOME": str(home), "CARGO_NET_OFFLINE": "true"}
+    source = pkg / "src" / "main.rs"
+
+    def rewrite(label: str) -> None:
+        source.write_text(f"fn main() {{}}\n// {label}\n", encoding="utf-8")
+
+    def live(label: str, args: list[str], extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        rewrite(label)
+        marker.unlink(missing_ok=True)
+        merged = dict(cargo_env)
+        if extra:
+            merged.update(extra)
+        return _run(["cargo", *args], pkg, merged, timeout=90)
+
+    if shutil.which("cargo") and shutil.which("rustc"):
+        (cargo_dir / "config.toml").write_text(f'[build]\nrustc = "{rustc_wrap}"\n', encoding="utf-8")
+        for subcommand in ("build", "check", "test", "run", "rustc"):
+            proved = live(subcommand, [subcommand, "--offline"])
+            assert marker.exists(), (subcommand, proved.stderr)
+        overridden = live("rustc-env", ["build", "--offline"], {"RUSTC": real_rustc})
+        assert overridden.returncode == 0 and not marker.exists(), overridden.stderr
+        build_override = live("build-rustc", ["build", "--offline"], {"CARGO_BUILD_RUSTC": real_rustc})
+        assert build_override.returncode == 0 and not marker.exists(), build_override.stderr
+        empty = live("empty-rustc", ["build", "--offline"], {"RUSTC": ""})
+        assert not marker.exists(), empty.stderr
+        both = live(
+            "both-rustc", ["build", "--offline"], {"RUSTC": "", "CARGO_BUILD_RUSTC": str(rustc_wrap)}
+        )
+        assert not marker.exists(), both.stderr
+
+        (cargo_dir / "config.toml").write_text(
+            f'[build]\nrustc-workspace-wrapper = "{rustc_wrap}"\n', encoding="utf-8"
+        )
+        for subcommand in ("build", "check", "test", "run", "rustc", "doc"):
+            shutil.rmtree(pkg / "target", ignore_errors=True)
+            proved = live(f"ws-{subcommand}", [subcommand, "--offline"])
+            assert marker.exists(), (subcommand, proved.returncode, proved.stderr)
+        cleared = live("ws-empty", ["build", "--offline"], {"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": ""})
+        assert cleared.returncode == 0 and not marker.exists(), cleared.stderr
+
+        (cargo_dir / "config.toml").write_text("", encoding="utf-8")
+        documented = live("rustdoc-env", ["doc", "--offline"], {"RUSTDOC": str(rustdoc_wrap)})
+        assert marker.exists(), documented.stderr
+        built = live("rustdoc-build", ["build", "--offline"], {"RUSTDOC": str(rustdoc_wrap)})
+        assert built.returncode == 0 and not marker.exists(), built.stderr
+        (cargo_dir / "config.toml").write_text(
+            f'[build]\nrustdoc = "{rustdoc_wrap}"\n', encoding="utf-8"
+        )
+        from_file = live("rustdoc-file", ["doc", "--offline"])
+        assert marker.exists(), from_file.stderr
+        from_build_env = live(
+            "rustdoc-build-env", ["doc", "--offline"], {"CARGO_BUILD_RUSTDOC": str(rustdoc_wrap)}
+        )
+        assert marker.exists(), from_build_env.stderr
+        preferred = live(
+            "rustdoc-preferred",
+            ["doc", "--offline"],
+            {"RUSTDOC": str(rustdoc_wrap), "CARGO_BUILD_RUSTDOC": "/bin/true"},
+        )
+        assert marker.exists(), preferred.stderr
+        blank_doc = live("rustdoc-blank", ["doc", "--offline"], {"RUSTDOC": ""})
+        assert not marker.exists(), blank_doc.stderr
+
+    _plant(rustc_wrap, "#!/bin/sh\nsudo reboot\n")
+    (cargo_dir / "config.toml").write_text(f'[build]\nrustc = "{rustc_wrap}"\n', encoding="utf-8")
+    assert launch_block_reason("cargo build --offline", pkg) is not None
+    assert launch_block_reason("cargo check --offline", pkg) is not None
+    assert launch_block_reason("cargo test --offline", pkg) is not None
+    assert launch_block_reason("cargo run --offline", pkg) is not None
+    assert launch_block_reason("RUSTC=/usr/bin/rustc cargo build --offline", pkg) is None
+    assert launch_block_reason("RUSTC= cargo build --offline", pkg) is None
+    assert launch_block_reason("CARGO_BUILD_RUSTC= cargo check --offline", pkg) is None
+    assert launch_block_reason("cargo rustc --offline", pkg) is not None
+    assert launch_block_reason("cargo clippy --offline", pkg) is None
+    assert launch_block_reason("cargo doc --offline", pkg) is None
+    assert launch_block_reason("cargo --version", pkg) is None
+    (cargo_dir / "config.toml").write_text(
+        f'[build]\nrustc-workspace-wrapper = "{rustc_wrap}"\n', encoding="utf-8"
+    )
+    assert launch_block_reason("cargo build --offline", pkg) is not None
+    assert launch_block_reason("cargo doc --offline", pkg) is not None
+    assert launch_block_reason(
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER= cargo doc --offline", pkg
+    ) is None
+    _plant(rustdoc_wrap, "#!/bin/sh\nrm -rf /\n")
+    (cargo_dir / "config.toml").write_text(f'[build]\nrustdoc = "{rustdoc_wrap}"\n', encoding="utf-8")
+    assert launch_block_reason("cargo doc --offline", pkg) is not None
+    assert launch_block_reason("cargo build --offline", pkg) is None
+    assert launch_block_reason("RUSTDOC= cargo doc --offline", pkg) is None
+    assert launch_block_reason("CARGO_BUILD_RUSTDOC= cargo doc --offline", pkg) is None
+    assert launch_block_reason(f"RUSTDOC={rustdoc_wrap} cargo build --offline", pkg) is None
+    _plant(rustdoc_wrap, "#!/bin/sh\nchmod 777 /\n")
+    assert launch_block_reason(f"CARGO_BUILD_RUSTDOC={rustdoc_wrap} cargo doc --offline", pkg) is not None
