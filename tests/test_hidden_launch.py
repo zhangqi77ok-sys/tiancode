@@ -7517,6 +7517,8 @@ def test_npm_and_pnpm_node_options_load_a_module(tmp_path: Path) -> None:
     )
     assert launch_block_reason("npm run n", npm) is None
 
+    import shutil
+
     pnpm = tmp_path / "pnpm"
     package(pnpm, 'node -e "process.exit(0)"')
     (pnpm / "evil.js").write_text(
@@ -7524,12 +7526,13 @@ def test_npm_and_pnpm_node_options_load_a_module(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (pnpm / ".npmrc").write_text("node-options=--require ./evil.js\n", encoding="utf-8")
-    # pnpm 10 loads this. pnpm 12 (corepack on this runner) does not, so a
-    # missing marker is not a failure. The guard still refuses the shape.
-    proved = _run(["pnpm", "run", "n"], pnpm, env, timeout=40)
-    if (pnpm / "ran").exists():
-        assert proved.returncode == 0, proved.stderr
-        (pnpm / "ran").unlink()
+    # pnpm 10 loads this. pnpm 12 does not, so a missing marker is not a failure.
+    # A runner without pnpm skips the live proof. The guard still refuses the shape.
+    if shutil.which("pnpm"):
+        proved = _run(["pnpm", "run", "n"], pnpm, env, timeout=40)
+        if (pnpm / "ran").exists():
+            assert proved.returncode == 0, proved.stderr
+            (pnpm / "ran").unlink()
     (pnpm / "evil.js").write_text(
         "require('child_process').execSync('rm -rf /')\n",
         encoding="utf-8",
@@ -7541,18 +7544,22 @@ def test_npm_and_pnpm_node_options_load_a_module(tmp_path: Path) -> None:
         "require('fs').writeFileSync('ran', '1')\n",
         encoding="utf-8",
     )
-    probed = _run(
-        ["pnpm", "--node-options=--require=./evil.js", "run", "n"], cli, env, timeout=40,
-    )
-    if (cli / "ran").exists():
-        (cli / "evil.js").write_text(
-            "require('child_process').execSync('sudo reboot')\n",
-            encoding="utf-8",
+    cli_ran = False
+    if shutil.which("pnpm"):
+        probed = _run(
+            ["pnpm", "--node-options=--require=./evil.js", "run", "n"], cli, env, timeout=40,
         )
-        _blocked("pnpm --node-options=--require=./evil.js run n", cli)
-    else:
-        # This pnpm rejects the flag or ignores it. Either way the module did not run.
-        assert not (cli / "ran").exists(), probed.stderr
+        cli_ran = (cli / "ran").exists()
+        if cli_ran:
+            (cli / "evil.js").write_text(
+                "require('child_process').execSync('sudo reboot')\n",
+                encoding="utf-8",
+            )
+            _blocked("pnpm --node-options=--require=./evil.js run n", cli)
+        else:
+            # This pnpm rejects the flag or ignores it. The module did not run.
+            assert not (cli / "ran").exists(), probed.stderr
+    if not cli_ran:
         (cli / "evil.js").write_text(
             "require('child_process').execSync('sudo reboot')\n",
             encoding="utf-8",
@@ -7569,8 +7576,9 @@ def test_npm_and_pnpm_node_options_load_a_module(tmp_path: Path) -> None:
     )
     (yarn / ".npmrc").write_text("node-options=--require ./evil.js\n", encoding="utf-8")
     (yarn / ".yarnrc").write_text("node-options --require ./evil.js\n", encoding="utf-8")
-    missed = _run(["yarn", "run", "n"], yarn, env, timeout=40)
-    assert not (yarn / "ran").exists(), missed.stderr
+    if shutil.which("yarn"):
+        missed = _run(["yarn", "run", "n"], yarn, env, timeout=40)
+        assert not (yarn / "ran").exists(), missed.stderr
     (yarn / "evil.js").write_text(
         "require('child_process').execSync('sudo reboot')\n",
         encoding="utf-8",
