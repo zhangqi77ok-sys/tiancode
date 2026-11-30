@@ -659,9 +659,15 @@ def test_make_more_builtin_suffixes_run(tmp_path: Path) -> None:
     assert recipe_block_reason("make CXX=sudo all", tmp_path) is None
 
 
-def _tool(path: Path, marker: Path) -> None:
-    path.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n", encoding="utf-8")
+def _tool(path: Path, marker: Path, *, yacc: bool = False) -> None:
+    extra = "printf 'int x;\\n' > y.tab.c\n" if yacc else ""
+    path.write_text(f"#!/bin/sh\ntouch {marker}\n{extra}exit 0\n", encoding="utf-8")
     path.chmod(0o755)
+
+
+def _newer_than(path: Path, other: Path) -> None:
+    newer = other.stat().st_mtime_ns + 2_000_000_000
+    os.utime(path, ns=(newer, newer))
 
 
 def test_make_lint_preprocess_and_archive_member_run(tmp_path: Path) -> None:
@@ -675,6 +681,8 @@ def test_make_lint_preprocess_and_archive_member_run(tmp_path: Path) -> None:
 
     (tmp_path / "foo.c").write_text("int x;\n", encoding="utf-8")
     (tmp_path / "foo.y").write_text("%%\n%%\n", encoding="utf-8")
+    # Same-second writes look current on a coarse clock and stale on CI.
+    _newer_than(tmp_path / "foo.c", tmp_path / "foo.y")
     proved = _run_make(tmp_path, f"make -s LINT={tool} YACC={spare} foo.ln")
     assert marker.exists() and not other.exists(), proved.stderr
     marker.unlink()
@@ -767,6 +775,151 @@ def test_make_lint_preprocess_and_archive_member_run(tmp_path: Path) -> None:
     assert (tmp_path / "cc-ran").exists() and (tmp_path / "ar-ran").exists(), proved.stderr
     assert recipe_block_reason("make CXX=sudo 'lib.a(foo.o)'", tmp_path) is not None
     assert recipe_block_reason("make CC=sudo 'lib.a(foo.o)'", tmp_path) is None
+
+
+def test_make_rebuilds_an_older_builtin_source(tmp_path: Path) -> None:
+    yacc_ran = tmp_path / "yacc-ran"
+    lint_ran = tmp_path / "lint-ran"
+    rm_ran = tmp_path / "rm-ran"
+    lex_ran = tmp_path / "lex-ran"
+    cc_ran = tmp_path / "cc-ran"
+    cxx_ran = tmp_path / "cxx-ran"
+    as_ran = tmp_path / "as-ran"
+    ar_ran = tmp_path / "ar-ran"
+    yacc = tmp_path / "yacc.sh"
+    lint = tmp_path / "lint.sh"
+    remover = tmp_path / "rm.sh"
+    lex = tmp_path / "lex.sh"
+    cc = tmp_path / "cc.sh"
+    cxx = tmp_path / "cxx.sh"
+    assembler = tmp_path / "as.sh"
+    ar = tmp_path / "ar.sh"
+    _tool(yacc, yacc_ran, yacc=True)
+    _tool(lint, lint_ran)
+    _tool(remover, rm_ran)
+    _tool(lex, lex_ran)
+    _tool(cc, cc_ran)
+    _tool(cxx, cxx_ran)
+    _tool(assembler, as_ran)
+    _tool(ar, ar_ran)
+    (tmp_path / "Makefile").write_text("all:\n\techo hi\n", encoding="utf-8")
+    origin = 1_700_000_000_000_000_000
+
+    def stamp(name: str, step: int) -> None:
+        when = origin + step * 1_000_000_000
+        os.utime(tmp_path / name, ns=(when, when))
+
+    def clear(*names: Path) -> None:
+        for name in names:
+            name.unlink(missing_ok=True)
+
+    (tmp_path / "foo.c").write_text("int x;\n", encoding="utf-8")
+    (tmp_path / "foo.y").write_text("%%\n%%\n", encoding="utf-8")
+    (tmp_path / "foo.l").write_text("%%\n%%\n", encoding="utf-8")
+    stamp("foo.c", 1)
+    stamp("foo.y", 2)
+    stamp("foo.l", 3)
+    assert recipe_block_reason("make YACC=sudo foo.ln", tmp_path) is not None
+    assert recipe_block_reason("make LINT='chmod 777 /' foo.ln", tmp_path) is not None
+    assert recipe_block_reason("make RM='rm -rf /' foo.ln", tmp_path) is None
+    assert recipe_block_reason("make LEX=sudo foo.ln", tmp_path) is None
+    assert recipe_block_reason("make -n YACC=sudo foo.ln", tmp_path) is None
+    proved = _run_make(
+        tmp_path,
+        f"make -s YACC={yacc} LINT={lint} RM={remover} LEX={lex} foo.ln",
+    )
+    assert yacc_ran.exists() and lint_ran.exists(), proved.stderr
+    assert not rm_ran.exists() and not lex_ran.exists(), proved.stderr
+    clear(yacc_ran, lint_ran)
+    dry = _run_make(tmp_path, f"make -n YACC={yacc} LINT={lint} foo.ln")
+    assert not yacc_ran.exists() and not lint_ran.exists(), dry.stderr
+
+    stamp("foo.y", 1)
+    stamp("foo.c", 2)
+    stamp("foo.l", 3)
+    assert recipe_block_reason("make YACC=sudo foo.ln", tmp_path) is None
+    assert recipe_block_reason("make LEX=sudo foo.ln", tmp_path) is None
+    clear(yacc_ran, lint_ran, lex_ran, rm_ran)
+    missed = _run_make(
+        tmp_path,
+        f"make -s YACC={yacc} LINT={lint} RM={remover} LEX={lex} foo.ln",
+    )
+    assert lint_ran.exists() and not yacc_ran.exists(), missed.stderr
+    assert not lex_ran.exists() and not rm_ran.exists(), missed.stderr
+    (tmp_path / "foo.y").unlink()
+    (tmp_path / "foo.ln").unlink(missing_ok=True)
+    stamp("foo.c", 1)
+    stamp("foo.l", 2)
+    assert recipe_block_reason("make LEX=sudo foo.ln", tmp_path) is not None
+    assert recipe_block_reason("make RM=sudo foo.ln", tmp_path) is not None
+    clear(lex_ran, rm_ran, lint_ran)
+    proved = _run_make(tmp_path, f"make -s LEX={lex} RM={remover} LINT={lint} foo.ln")
+    assert lex_ran.exists() and rm_ran.exists() and lint_ran.exists(), proved.stderr
+    for name in ("foo.c", "foo.l", "foo.ln"):
+        (tmp_path / name).unlink(missing_ok=True)
+
+    (tmp_path / "foo.o").write_text("x\n", encoding="utf-8")
+    (tmp_path / "foo.c").write_text("int x;\n", encoding="utf-8")
+    (tmp_path / "foo.y").write_text("%%\n%%\n", encoding="utf-8")
+    (tmp_path / "foo.cc").write_text("int x;\n", encoding="utf-8")
+    stamp("foo.o", 1)
+    stamp("foo.c", 2)
+    stamp("foo.y", 3)
+    stamp("foo.cc", 4)
+    assert recipe_block_reason("make YACC=sudo 'lib.a(foo.o)'", tmp_path) is not None
+    assert recipe_block_reason("make CC='rm -rf /' 'lib.a(foo.o)'", tmp_path) is not None
+    assert recipe_block_reason("make CXX=sudo 'lib.a(foo.o)'", tmp_path) is None
+    clear(yacc_ran, cc_ran, cxx_ran, ar_ran)
+    proved = _run_make(
+        tmp_path, f"make -s YACC={yacc} CC={cc} CXX={cxx} AR={ar} 'lib.a(foo.o)'"
+    )
+    assert yacc_ran.exists() and cc_ran.exists() and ar_ran.exists(), proved.stderr
+    assert not cxx_ran.exists(), proved.stderr
+    stamp("foo.y", 1)
+    stamp("foo.c", 2)
+    stamp("foo.cc", 3)
+    stamp("foo.o", 4)
+    assert recipe_block_reason("make CC=sudo 'lib.a(foo.o)'", tmp_path) is None
+    assert recipe_block_reason("make CXX=sudo 'lib.a(foo.o)'", tmp_path) is None
+    assert recipe_block_reason("make YACC=sudo 'lib.a(foo.o)'", tmp_path) is None
+    assert recipe_block_reason("make AR='chmod 777 /' 'lib.a(foo.o)'", tmp_path) is not None
+    clear(yacc_ran, cc_ran, cxx_ran, ar_ran)
+    proved = _run_make(
+        tmp_path, f"make -s YACC={yacc} CC={cc} CXX={cxx} AR={ar} 'lib.a(foo.o)'"
+    )
+    assert ar_ran.exists() and not cc_ran.exists(), proved.stderr
+    assert not yacc_ran.exists() and not cxx_ran.exists(), proved.stderr
+    for name in ("foo.o", "foo.c", "foo.y", "foo.cc"):
+        (tmp_path / name).unlink(missing_ok=True)
+
+    (tmp_path / "foo.s").write_text("x\n", encoding="utf-8")
+    (tmp_path / "foo.S").write_text("x\n", encoding="utf-8")
+    (tmp_path / "foo.o").write_text("x\n", encoding="utf-8")
+    stamp("foo.s", 1)
+    stamp("foo.o", 2)
+    stamp("foo.S", 3)
+    assert recipe_block_reason("make CC=sudo foo", tmp_path) is not None
+    assert recipe_block_reason("make AS=sudo foo", tmp_path) is not None
+    assert recipe_block_reason("make -n CC=sudo foo", tmp_path) is None
+    clear(cc_ran, as_ran)
+    proved = _run_make(tmp_path, f"make -s CC={cc} AS={assembler} foo")
+    assert cc_ran.exists() and as_ran.exists(), proved.stderr
+    stamp("foo.S", 1)
+    stamp("foo.s", 2)
+    stamp("foo.o", 3)
+    assert recipe_block_reason("make CC=sudo foo.o", tmp_path) is None
+    assert recipe_block_reason("make AS=sudo foo.o", tmp_path) is not None
+    clear(cc_ran, as_ran)
+    missed = _run_make(tmp_path, f"make -s CC={cc} AS={assembler} foo.o")
+    assert not cc_ran.exists() and not as_ran.exists(), missed.stderr
+    stamp("foo.s", 1)
+    stamp("foo.S", 2)
+    (tmp_path / "foo.o").unlink()
+    assert recipe_block_reason("make CC=sudo foo.o", tmp_path) is not None
+    assert recipe_block_reason("make AS='rm -rf /' foo.o", tmp_path) is not None
+    clear(cc_ran, as_ran)
+    proved = _run_make(tmp_path, f"make -s CC={cc} AS={assembler} foo.o")
+    assert cc_ran.exists() and as_ran.exists(), proved.stderr
 
 
 def test_make_checkout_runs_co_even_on_dry_run(tmp_path: Path) -> None:

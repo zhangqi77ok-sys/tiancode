@@ -15,28 +15,34 @@ process, not a file in the workspace.
 The check is a bounded reader, not a full make implementation. It does expand
 `$(call)`, `$(foreach)`, and `$(eval)` far enough to see a recipe those
 functions write, and it applies a suffix rule when the prerequisite file is
-already in the working directory. `$(wildcard)`, secondary expansion, and a
-prerequisite that itself has to be built are not modeled, except one archive
-member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then runs
-`AR` when that source is already present. `$(shell)` inside a recursive
-variable is checked when that variable is expanded into a recipe that would
-run, and immediately when the assignment or `$(eval)` runs while the file is
-read. Make runs those functions and recipe lines through `SHELL`. A
-command-line `SHELL` replaces the makefile, including for `$(shell)` while
-the file is read; `make -n` still does not start an ordinary recipe. `CO`
-does run under `-n`, `-q`, and `--question`, because its recipe starts with
-`+`, and it does not run under `-t` or `--touch`. The environment `SHELL` is
-ignored. When a target has no recipe and a built-in source is already in the
-directory, that rule's tool is checked. GNU make 4.3's order is followed:
-`YACC`, `LEX`, `CTANGLE`, then `CC` / `CXX` / `PC` / `FC` / `OBJC` / `AS` /
-`M2C` for the object or the link, `CC` again to preprocess `.S` into `.s`
-and to link `.s` / `.S`, `TEX` / `TEXI2DVI`, `MAKEINFO`, `CWEAVE`, `WEAVE`,
-and `TANGLE`. `.ln` uses `LINT`, and the `.y` / `.l` lint recipes also run
-`YACC` or `LEX` and `RM`. `.F` and `.r` preprocess to `.f` with `FC`. A
-missing target is checked out with `CO` from `,v` / `RCS` or `GET` from
+already in the working directory. `$(wildcard)` and secondary expansion are
+not modeled. A prerequisite that is not on disk is not chased, except one
+archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
+runs `AR` when that source is already present. A source that is already on
+disk is still rebuilt when it is strictly older than the built-in file that
+produces it, or when that file is itself out of date the same way. Make uses
+the first such producer that exists; a later one does not run while the
+earlier file exists and is current. `$(shell)` inside a recursive variable is
+checked when that variable is expanded into a recipe that would run, and
+immediately when the assignment or `$(eval)` runs while the file is read.
+Make runs those functions and recipe lines through `SHELL`. A command-line
+`SHELL` replaces the makefile, including for `$(shell)` while the file is
+read; `make -n` still does not start an ordinary recipe. `CO` does run under
+`-n`, `-q`, and `--question`, because its recipe starts with `+`, and it does
+not run under `-t` or `--touch`. The environment `SHELL` is ignored. When a
+target has no recipe and a built-in source is already in the directory, that
+rule's tool is checked. GNU make 4.3's order is followed: `YACC`, `LEX`,
+`CTANGLE`, then `CC` / `CXX` / `PC` / `FC` / `OBJC` / `AS` / `M2C` for the
+object or the link, `CC` again to preprocess `.S` into `.s` and to link `.s`
+/ `.S`, `TEX` / `TEXI2DVI`, `MAKEINFO`, `CWEAVE`, `WEAVE`, and `TANGLE`.
+`.ln` uses `LINT`. `.ln` from a missing `.c` also runs `YACC` or `LEX` and
+`RM`. An older `.c` is rebuilt with `YACC` before `LINT` when `.y` is newer;
+that rebuild does not run `RM`. `.F` and `.r` preprocess to `.f` with `FC`.
+A missing target is checked out with `CO` from `,v` / `RCS` or `GET` from
 `s.` / `SCCS` when no earlier rule matches. The first source that is already
 present wins. A tool that was not set is the system one and is left alone.
-`.s` to `.o` uses `AS`, not `CC`. `.S` to `.o` uses `CC`, not `CPP`.
+`.s` to `.o` uses `AS`, not `CC`, unless `.S` is newer than `.s` and the
+preprocess runs `CC` first. `.S` to `.o` uses `CC`, not `CPP`.
 """
 
 from __future__ import annotations
@@ -808,7 +814,10 @@ def _dangerous_recipe(text: str) -> bool:
 # A `.c` and a `.cc` for the same stem use `CC`, which is make's order.
 # Linking a lone `.cc` / `.cpp` / `.C` uses `CXX`. Linking a lone `.s` or
 # `.S` uses `CC`, not `AS`. `.c` from `.l` also runs `RM`. `.ln` from `.y`
-# or `.l` runs that tool, `LINT`, and `RM`. `.c` wins over `.y` for `.ln`.
+# or `.l` runs that tool, `LINT`, and `RM`. `.c` wins over `.y` for `.ln`
+# when `foo.c` is current. A newer `foo.y` rebuilds `foo.c` with `YACC`
+# before `LINT`, and that step does not use `RM`. An older `foo.y` does
+# not lose to a newer `foo.l`.
 _BUILTIN_RULES = (
     (".ln", ".c", ("LINT",)),
     (".ln", ".y", ("YACC", "LINT", "RM")),
@@ -898,22 +907,65 @@ def _checkout_programs(target: str, directory: Path) -> List[str]:
     return []
 
 
+def _mtime_ns(directory: Path, name: str) -> Optional[int]:
+    """The mtime make would compare. Unknown when this is not a regular file."""
+    path = directory / name
+    try:
+        if not path.is_file():
+            return None
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _builtin_source(target: str, target_suffix: str, source_suffix: str) -> str:
+    """The prerequisite name for one built-in rule, or empty when it does not apply."""
+    if target_suffix:
+        if target == target_suffix or not target.endswith(target_suffix):
+            return ""
+        stem = target[: -len(target_suffix)]
+        if not stem:
+            return ""
+        return stem + source_suffix
+    if not target:
+        return ""
+    return target + source_suffix
+
+
+def _stale_programs(intermediate: str, directory: Path, depth: int = 0) -> List[str]:
+    """Tools that rebuild `intermediate` before the recipe that uses it.
+
+    Make keeps the first built-in source that is already on disk. That source
+    is rebuilt when it is strictly newer than `intermediate`, or when it is
+    itself out of date the same way. A later source does not run while the
+    earlier file exists and is current. A missing file is not chased: the
+    caller already selected a source that is present.
+    """
+    if depth > 8 or not intermediate:
+        return []
+    current = _mtime_ns(directory, intermediate)
+    if current is None:
+        return []
+    for target_suffix, source_suffix, variables in _BUILTIN_RULES:
+        source = _builtin_source(intermediate, target_suffix, source_suffix)
+        if not source or not _prereq_present(directory, source):
+            continue
+        nested = _stale_programs(source, directory, depth + 1)
+        source_time = _mtime_ns(directory, source)
+        if nested or (source_time is not None and source_time > current):
+            return [*nested, *variables]
+        return []
+    return []
+
+
 def _suffix_programs(target: str, directory: Path) -> List[str]:
     """Tools for one built-in suffix or link rule whose source is present."""
     if not target:
         return []
     for target_suffix, source_suffix, variables in _BUILTIN_RULES:
-        if target_suffix:
-            if target == target_suffix or not target.endswith(target_suffix):
-                continue
-            stem = target[: -len(target_suffix)]
-            if not stem:
-                continue
-            source = stem + source_suffix
-        else:
-            source = target + source_suffix
-        if _prereq_present(directory, source):
-            return list(variables)
+        source = _builtin_source(target, target_suffix, source_suffix)
+        if source and _prereq_present(directory, source):
+            return [*_stale_programs(source, directory), *variables]
     return []
 
 
@@ -923,14 +975,15 @@ def _builtin_programs(target: str, directory: Path) -> List[str]:
     The source has to already be in the working directory. The first matching
     rule in `_BUILTIN_RULES` wins, which is make 4.3's order. A target named
     `hello.c` is not a link of `hello.c.c`. `lib.a(foo.o)` runs `AR` when
-    `foo.o` exists, and also the tool that would build `foo.o` when only
-    `foo.c` or `foo.cc` is there. `CO` and `GET` apply only when no suffix or
-    link rule matched. An `echo` recipe named `all` does not consult them.
+    `foo.o` exists, and also the tool that would rebuild that member when it
+    is older than `foo.c` or `foo.cc`. A missing member is built the same way
+    and then archived. `CO` and `GET` apply only when no suffix or link rule
+    matched. An `echo` recipe named `all` does not consult them.
     """
     member = _archive_member(target)
     if member:
         if _prereq_present(directory, member):
-            return ["AR"]
+            return [*_stale_programs(member, directory), "AR"]
         built = _suffix_programs(member, directory)
         if built:
             return [*built, "AR"]
