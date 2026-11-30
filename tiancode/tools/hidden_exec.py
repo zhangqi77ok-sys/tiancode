@@ -1768,6 +1768,8 @@ def source_hook_names(
     `bisect start` does too, so every `start` is checked.
     `git hook run <name>` runs that one hook. `config` is consulted for
     `pull.rebase`; the command line wins over that key.
+    `gc --auto` runs `pre-auto-gc` once there are enough loose objects.
+    A full `gc` does not. The guard does not count objects.
     """
     sub = _git_subcommand(words)
     if not sub:
@@ -1797,6 +1799,8 @@ def source_hook_names(
             names.extend(["pre-merge-commit", "commit-msg"])
     if sub == "bisect" and _bisect_checks_out(args):
         names.append("post-checkout")
+    if sub == "gc" and _flag_present(args, frozenset({"--auto"})):
+        names.append("pre-auto-gc")
     if sub == "hook":
         hook_name = _hook_run_name(args)
         if hook_name:
@@ -1919,7 +1923,9 @@ def _replace_updates(args: Sequence[str]) -> bool:
     return len(positionals) >= 1
 
 
-def _runs_fsmonitor(words: Sequence[str]) -> bool:
+def _runs_fsmonitor(
+    words: Sequence[str], config: Optional[Dict[str, str]] = None
+) -> bool:
     """True when this command was proved to run `core.fsmonitor`.
 
     `switch -c` at the current commit does not. A start-point does, and so
@@ -1928,11 +1934,21 @@ def _runs_fsmonitor(words: Sequence[str]) -> bool:
     `apply` does only with `--index` or `--cached`. `sparse-checkout init`,
     `set`, `add`, `reapply`, and `disable` do. `list` does not. `log` and
     `show` do not. `gc --auto` does not. `read-tree -n` does not.
+    `clean` does when it is allowed to delete or print (`-f`, `-n`, `-i`),
+    or when `clean.requireForce` is false. A bare `git clean` and `clean -h`
+    do not. `difftool` does, including a clean tree and `--cached`, but not
+    `--tool-help` or two revisions. `mergetool` does unless it is help.
     """
     sub = _git_subcommand(words)
     if sub in _GIT_FS_COMMANDS:
         return True
     args = _git_args(words)
+    if sub == "clean":
+        return _clean_runs_fsmonitor(args, config or {})
+    if sub == "difftool":
+        return _difftool_runs_fsmonitor(args)
+    if sub == "mergetool":
+        return _mergetool_runs_fsmonitor(args)
     if sub == "switch":
         return _switch_runs_fsmonitor(args)
     if sub in {"cherry-pick", "revert", "am", "diff-tree"}:
@@ -1954,6 +1970,104 @@ def _runs_fsmonitor(words: Sequence[str]) -> bool:
     if sub == "maintenance":
         return _maintenance_runs_gc(args)
     return False
+
+
+_CLEAN_ACT = frozenset("fni")
+_DIFFTOOL_VALUES = frozenset({"--tool", "-t", "--extcmd", "-x"})
+_REVISION_MARK = re.compile(r"~|\^|\.\.")
+
+
+def _clean_runs_fsmonitor(args: Sequence[str], config: Dict[str, str]) -> bool:
+    """True when `git clean` refreshes the worktree.
+
+    `-f`, `-n`, and `-i` do, including inside a cluster such as `-fd`.
+    `--dry-run`, `--force`, and `--interactive` do too. A bare `git clean`
+    does only when `clean.requireForce` is false. `-h` and `--help` do not.
+    """
+    if _flag_present(args, frozenset({"-h", "--help"})):
+        return False
+    acted = False
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            break
+        name, eq, _value = word.partition("=")
+        if name in {"-n", "--dry-run", "-f", "--force", "-i", "--interactive"}:
+            acted = True
+        elif word.startswith("-") and not word.startswith("--") and word != "-":
+            cluster = word[1:]
+            cursor = 0
+            while cursor < len(cluster):
+                flag = cluster[cursor]
+                if flag in _CLEAN_ACT:
+                    acted = True
+                    cursor += 1
+                    continue
+                if flag == "e":
+                    break
+                cursor += 1
+        if name == "-e" and not eq:
+            index += 2
+            continue
+        index += 1
+    if acted:
+        return True
+    required = config.get("clean.requireforce", "")
+    return required.strip().lower() in {"false", "no", "off", "0"}
+
+
+def _revision_token(word: str) -> bool:
+    """A commit-ish written in the command, not a path.
+
+    `HEAD` and `HEAD~1` are one revision and still refresh. `HEAD~1..HEAD`
+    and `HEAD...HEAD~1` do not. `a.txt` and `dir/b.txt` are paths.
+    """
+    if word in {"HEAD", "@"} or word.startswith(("HEAD", "@{")):
+        return True
+    if re.fullmatch(r"[0-9a-fA-F]{4,64}", word):
+        return True
+    if word.startswith("refs/"):
+        return True
+    return _REVISION_MARK.search(word) is not None
+
+
+def _difftool_runs_fsmonitor(args: Sequence[str]) -> bool:
+    """`git difftool` refreshes unless it only compares two revisions or is help.
+
+    `--cached` still refreshes. `--tool-help`, `-h`, and `--help` do not.
+    One revision such as `HEAD~1` still refreshes. A `..` or `...` range does not.
+    """
+    if _flag_present(args, frozenset({"-h", "--help", "--tool-help"})):
+        return False
+    revisions = 0
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            break
+        name, eq, _value = word.partition("=")
+        if word.startswith("-") and word != "-":
+            if name in _DIFFTOOL_VALUES and not eq:
+                index += 2
+                continue
+            index += 1
+            continue
+        if ".." in word:
+            # `HEAD~1..HEAD` is one word and does not refresh.
+            revisions += 2
+        elif _revision_token(word):
+            revisions += 1
+        index += 1
+    return revisions < 2
+
+
+def _mergetool_runs_fsmonitor(args: Sequence[str]) -> bool:
+    """`git mergetool` refreshes even when no merge is in progress.
+
+    `-h`, `--help`, and `--tool-help` do not.
+    """
+    return not _flag_present(args, frozenset({"-h", "--help", "--tool-help"}))
 
 
 _SWITCH_CREATE = frozenset({"-c", "--create", "-C", "--force-create"})
@@ -2897,7 +3011,7 @@ def _triggered_git_commands(
         return []
     found: List[str] = []
     monitor = config.get("core.fsmonitor", "")
-    if monitor and _runs_fsmonitor(words):
+    if monitor and _runs_fsmonitor(words, config):
         found.append(monitor)
     ssh = _resolved_ssh_command(config, assignments, parent_env)
     if ssh and (

@@ -658,3 +658,228 @@ def test_make_more_builtin_suffixes_run(tmp_path: Path) -> None:
     assert recipe_block_reason("make CXX=sudo foo", tmp_path) is not None
     assert recipe_block_reason("make CXX=sudo all", tmp_path) is None
 
+
+def _tool(path: Path, marker: Path) -> None:
+    path.write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def test_make_lint_preprocess_and_archive_member_run(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    other = tmp_path / "other"
+    tool = tmp_path / "tool.sh"
+    spare = tmp_path / "spare.sh"
+    _tool(tool, marker)
+    _tool(spare, other)
+    (tmp_path / "Makefile").write_text("all:\n\techo hi\n", encoding="utf-8")
+
+    (tmp_path / "foo.c").write_text("int x;\n", encoding="utf-8")
+    (tmp_path / "foo.y").write_text("%%\n%%\n", encoding="utf-8")
+    proved = _run_make(tmp_path, f"make -s LINT={tool} YACC={spare} foo.ln")
+    assert marker.exists() and not other.exists(), proved.stderr
+    marker.unlink()
+    assert recipe_block_reason("make -n LINT=sudo foo.ln", tmp_path) is None
+    assert recipe_block_reason("make LINT=sudo foo.ln", tmp_path) is not None
+    assert recipe_block_reason("make YACC=sudo foo.ln", tmp_path) is None
+    (tmp_path / "foo.c").unlink()
+    (tmp_path / "foo.y").unlink()
+
+    (tmp_path / "foo.y").write_text("%%\n%%\n", encoding="utf-8")
+    for variable in ("YACC", "LINT", "RM"):
+        for stale in ("foo.ln", "foo.c", "y.tab.c", "y.tab.h"):
+            (tmp_path / stale).unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        other.unlink(missing_ok=True)
+        proved = _run_make(
+            tmp_path, f"make -s YACC={tool} LINT={tool} RM={tool} {variable}={spare} foo.ln"
+        )
+        assert other.exists(), (variable, proved.stderr, proved.stdout)
+    assert recipe_block_reason("make YACC=sudo foo.ln", tmp_path) is not None
+    assert recipe_block_reason("make LINT='chmod 777 /' foo.ln", tmp_path) is not None
+    assert recipe_block_reason("make RM='rm -rf /' foo.ln", tmp_path) is not None
+    assert recipe_block_reason("make RM='rm -f' foo.ln", tmp_path) is None
+    (tmp_path / "foo.y").unlink()
+
+    (tmp_path / "foo.l").write_text("%%\n%%\n", encoding="utf-8")
+    for variable in ("LEX", "LINT", "RM"):
+        for stale in ("foo.ln", "foo.c", "lex.yy.c"):
+            (tmp_path / stale).unlink(missing_ok=True)
+        other.unlink(missing_ok=True)
+        proved = _run_make(
+            tmp_path, f"make -s LEX={tool} LINT={tool} RM={tool} {variable}={spare} foo.ln"
+        )
+        assert other.exists(), (variable, proved.stderr, proved.stdout)
+    (tmp_path / "foo.l").unlink()
+    (tmp_path / "foo.c").unlink(missing_ok=True)
+
+    (tmp_path / "bar.l").write_text("%%\n%%\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, f"make -s LEX=true RM={tool} bar.c")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    dry = _run_make(tmp_path, f"make -n LEX=true RM={tool} bar.c")
+    assert not marker.exists(), dry.stderr
+    assert recipe_block_reason("make -n RM=sudo bar.c", tmp_path) is None
+    assert recipe_block_reason("make RM=sudo bar.c", tmp_path) is not None
+    assert recipe_block_reason("make RM='rm -f' bar.c", tmp_path) is None
+    (tmp_path / "bar.l").unlink()
+    (tmp_path / "bar.c").unlink(missing_ok=True)
+
+    for source in ("baz.F", "baz.r"):
+        (tmp_path / source).write_text("x\n", encoding="utf-8")
+        marker.unlink(missing_ok=True)
+        proved = _run_make(tmp_path, f"make -s FC={tool} baz.f")
+        assert marker.exists(), (source, proved.stderr)
+        assert recipe_block_reason(f"make FC=sudo baz.f", tmp_path) is not None
+        assert recipe_block_reason("make -n FC=sudo baz.f", tmp_path) is None
+        (tmp_path / source).unlink()
+        (tmp_path / "baz.f").unlink(missing_ok=True)
+
+    (tmp_path / "foo.o").write_text("x\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, f"make -s AR={tool} 'lib.a(foo.o)'")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    dry = _run_make(tmp_path, f"make -n AR={tool} 'lib.a(foo.o)'")
+    assert not marker.exists(), dry.stderr
+    assert recipe_block_reason("make AR=sudo 'lib.a(foo.o)'", tmp_path) is not None
+    assert recipe_block_reason("make AR='chmod 777 /' 'lib.a(foo.o)'", tmp_path) is not None
+    assert recipe_block_reason("make AR=sudo lib.a", tmp_path) is None
+    assert recipe_block_reason("make 'lib.a(foo.o)'", tmp_path) is None
+    missed = _run_make(tmp_path, f"make -s AR={tool} lib.a")
+    assert not marker.exists(), missed.stderr
+
+    (tmp_path / "foo.o").unlink()
+    (tmp_path / "foo.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    cc = tmp_path / "cc.sh"
+    ar = tmp_path / "ar.sh"
+    _tool(cc, tmp_path / "cc-ran")
+    _tool(ar, tmp_path / "ar-ran")
+    proved = _run_make(tmp_path, f"make -s CC={cc} AR={ar} 'lib.a(foo.o)'")
+    assert (tmp_path / "cc-ran").exists() and (tmp_path / "ar-ran").exists(), proved.stderr
+    assert recipe_block_reason("make CC=sudo 'lib.a(foo.o)'", tmp_path) is not None
+    assert recipe_block_reason("make AR='rm -rf /' 'lib.a(foo.o)'", tmp_path) is not None
+    (tmp_path / "foo.c").unlink()
+    (tmp_path / "cc-ran").unlink()
+    (tmp_path / "ar-ran").unlink()
+    (tmp_path / "foo.cc").write_text("int main(){return 0;}\n", encoding="utf-8")
+    proved = _run_make(tmp_path, f"make -s CXX={cc} AR={ar} 'lib.a(foo.o)'")
+    assert (tmp_path / "cc-ran").exists() and (tmp_path / "ar-ran").exists(), proved.stderr
+    assert recipe_block_reason("make CXX=sudo 'lib.a(foo.o)'", tmp_path) is not None
+    assert recipe_block_reason("make CC=sudo 'lib.a(foo.o)'", tmp_path) is None
+
+
+def test_make_checkout_runs_co_even_on_dry_run(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    tool = tmp_path / "tool.sh"
+    _tool(tool, marker)
+    (tmp_path / "Makefile").write_text("all:\n\techo hi\n", encoding="utf-8")
+    (tmp_path / "blob,v").write_text("x\n", encoding="utf-8")
+    proved = _run_make(tmp_path, f"make -s CO={tool} blob")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    for flags in ("-n", "-q", "--question"):
+        marker.unlink(missing_ok=True)
+        (tmp_path / "blob").unlink(missing_ok=True)
+        proved = _run_make(tmp_path, f"make {flags} CO={tool} blob")
+        assert marker.exists(), (flags, proved.stderr)
+        assert recipe_block_reason(f"make {flags} CO=sudo blob", tmp_path) is not None
+    for flags in ("-t", "--touch", "-nt"):
+        marker.unlink(missing_ok=True)
+        (tmp_path / "blob").unlink(missing_ok=True)
+        missed = _run_make(tmp_path, f"make {flags} CO={tool} blob")
+        assert not marker.exists(), (flags, missed.stderr)
+        assert recipe_block_reason(f"make {flags} CO=sudo blob", tmp_path) is None
+    (tmp_path / "blob").write_text("have\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    missed = _run_make(tmp_path, f"make -s CO={tool} blob")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make CO=sudo blob", tmp_path) is None
+    (tmp_path / "blob").unlink()
+    (tmp_path / "blob.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    missed = _run_make(tmp_path, f"make -s CO={tool} CC=true blob")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make CO=sudo blob", tmp_path) is None
+    assert recipe_block_reason("make CC=sudo blob", tmp_path) is not None
+    assert recipe_block_reason("make -n CC=sudo blob", tmp_path) is None
+    (tmp_path / "blob.c").unlink()
+    (tmp_path / "blob,v").unlink()
+
+    (tmp_path / "RCS").mkdir()
+    (tmp_path / "RCS" / "note,v").write_text("x\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, f"make -s CO={tool} note")
+    assert marker.exists(), proved.stderr
+    assert recipe_block_reason("make CO='rm -rf /' note", tmp_path) is not None
+    (tmp_path / "note").unlink(missing_ok=True)
+    (tmp_path / "RCS" / "note,v").unlink()
+    (tmp_path / "RCS" / "note").write_text("x\n", encoding="utf-8")
+    marker.unlink()
+    proved = _run_make(tmp_path, f"make -n CO={tool} note")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "RCS" / "note").unlink()
+
+    (tmp_path / "s.item").write_text("x\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    (tmp_path / "item").unlink(missing_ok=True)
+    proved = _run_make(tmp_path, f"make -s GET={tool} item")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (tmp_path / "item").unlink(missing_ok=True)
+    missed = _run_make(tmp_path, f"make -n GET={tool} item")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make GET=sudo item", tmp_path) is not None
+    assert recipe_block_reason("make -n GET=sudo item", tmp_path) is None
+    (tmp_path / "item").write_text("have\n", encoding="utf-8")
+    assert recipe_block_reason("make GET=sudo item", tmp_path) is None
+    (tmp_path / "s.item").unlink()
+    (tmp_path / "item").unlink()
+
+    (tmp_path / "SCCS").mkdir()
+    (tmp_path / "SCCS" / "s.page").write_text("x\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, f"make -s GET={tool} page")
+    assert marker.exists(), proved.stderr
+    assert recipe_block_reason("make GET='chmod 777 /' page", tmp_path) is not None
+    (tmp_path / "page").unlink(missing_ok=True)
+
+    (tmp_path / "both,v").write_text("x\n", encoding="utf-8")
+    (tmp_path / "s.both").write_text("x\n", encoding="utf-8")
+    marker.unlink()
+    other = tmp_path / "get-ran"
+    getter = tmp_path / "get.sh"
+    _tool(getter, other)
+    proved = _run_make(tmp_path, f"make -s CO={tool} GET={getter} both")
+    assert marker.exists() and not other.exists(), proved.stderr
+    assert recipe_block_reason("make CO=sudo both", tmp_path) is not None
+    assert recipe_block_reason("make GET=sudo both", tmp_path) is None
+
+    nested = tmp_path / "sub"
+    nested.mkdir()
+    (nested / "blob,v").write_text("x\n", encoding="utf-8")
+    marker.unlink()
+    proved = _run_make(tmp_path, f"make -s CO={tool} sub/blob")
+    assert marker.exists(), proved.stderr
+    assert recipe_block_reason("make CO=sudo sub/blob", tmp_path) is not None
+    assert recipe_block_reason("make -n CO='rm -rf /' sub/blob", tmp_path) is not None
+    (nested / "RCS").mkdir()
+    (nested / "RCS" / "leaf,v").write_text("x\n", encoding="utf-8")
+    marker.unlink()
+    (nested / "leaf").unlink(missing_ok=True)
+    proved = _run_make(tmp_path, f"make -s CO={tool} sub/leaf")
+    assert marker.exists(), proved.stderr
+    (nested / "s.item").write_text("x\n", encoding="utf-8")
+    marker.unlink()
+    other.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, f"make -s GET={getter} sub/item")
+    assert other.exists(), proved.stderr
+    assert recipe_block_reason("make GET=sudo sub/item", tmp_path) is not None
+    # `RCS/sub/blob,v` is not the archive of `sub/blob`.
+    (tmp_path / "RCS" / "sub").mkdir(parents=True)
+    (tmp_path / "RCS" / "sub" / "gone,v").write_text("x\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    missed = _run_make(tmp_path, f"make -s CO={tool} sub/gone")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make CO=sudo sub/gone", tmp_path) is None
+
