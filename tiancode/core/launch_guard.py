@@ -2,11 +2,13 @@
 
 `git status` and `cmake -E echo` stay allowed. The checks below read the
 file the tool would execute: a git config or hook, a `//go:generate` line,
-a CMake `execute_process`, a Cargo `rustc-wrapper` or `runner`, a
-`PERL5OPT` module under a relative `-I`, a `PERL5DB` string, a Python
-`sitecustomize` on `PYTHONPATH`, a `CTestTestfile.cmake` `add_test`, and an
-ssh config `Match exec` or `ProxyCommand`. A symlink is not followed. This
-is not a language parser, and it does not start the tool to ask it.
+a Go environment file's `GOFLAGS`, a CMake `execute_process`, a Cargo
+`rustc-wrapper` or `runner` (including `RUSTC_WRAPPER`), a `PERL5OPT` module
+under a relative `-I`, a `PERL5DB` string, a Python `sitecustomize` on
+`PYTHONPATH`, a `CTestTestfile.cmake` `add_test`, an ssh config `Match exec`
+or `ProxyCommand`, and a `gcc`/`g++`/`clang` program selected by `-B` or
+`COMPILER_PATH`. A symlink is not followed. This is not a language parser,
+and it does not start the tool to ask it.
 """
 
 from __future__ import annotations
@@ -53,6 +55,8 @@ _INSPECTED = frozenset({"git", "go", "cmake", "cargo", "perl", "prove", "ctest"}
 _EXPORTED_ENV = frozenset({
     "GIT_EXTERNAL_DIFF", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "EDITOR",
     "GIT_ASKPASS", "PERL5DB", "PERL5OPT", "PYTHONPATH",
+    "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "GOFLAGS", "GOENV",
+    "COMPILER_PATH",
 })
 _WRAPPER_VALUE = re.compile(
     r"build\.rustc-wrapper\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|(\S+))",
@@ -143,7 +147,10 @@ def _reason_for(
     if program == "cmake":
         return _cmake_reason(words, cwd, root)
     if program == "cargo":
-        return _cargo_reason(words, cwd, root)
+        return _cargo_reason(words, cwd, root, assignments, parent)
+    kind = _compiler_kind(program)
+    if kind:
+        return _compiler_prefix_reason(kind, words, assignments, cwd, root, parent)
     if program == "perl":
         return _perl_reason(words, assignments, cwd, root, parent)
     if program in {"python", "python2", "python3"} or program.startswith("python3."):
@@ -1707,6 +1714,64 @@ def _submodule_foreach_reason(words: Sequence[str], cwd: Path, root: Path) -> Op
     return None
 
 
+def _goenv_goflags(
+    assignments: Sequence[str],
+    cwd: Path,
+    parent: Dict[str, str],
+) -> Tuple[Dict[str, str], List[str], Optional[str]]:
+    """Parent env and assignments after the Go env file supplies `GOFLAGS`.
+
+    A non-empty `GOFLAGS` in the command or the parent replaces the file.
+    An empty one does not: go treats it as unset and still reads the file.
+    `GOENV=off` skips the file. The default path is `$XDG_CONFIG_HOME/go/env`
+    or `$HOME/.config/go/env`, using the command's own `HOME`. `go version`
+    never reaches this function.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    merged = dict(parent)
+    kept = list(assignments)
+    supplied = _env_override("GOFLAGS", assignments, parent)
+    if supplied:
+        return merged, kept, None
+    location = _env_override("GOENV", assignments, parent)
+    if location == "off":
+        return merged, kept, None
+    if location:
+        path = _resolve(cwd, location)
+    else:
+        xdg = _env_override("XDG_CONFIG_HOME", assignments, parent)
+        if xdg:
+            path = _resolve(cwd, xdg) / "go" / "env"
+        else:
+            home = _env_override("HOME", assignments, parent)
+            if not home:
+                return merged, kept, None
+            home_path = Path(home)
+            if not home_path.is_absolute():
+                home_path = cwd / home_path
+            path = home_path / ".config" / "go" / "env"
+    text, error = _read_trusted(path)
+    if error == "link":
+        return merged, kept, "Go 环境文件是符号链接，已拒绝执行"
+    if error:
+        return merged, kept, "Go 环境文件无法作为普通文件读取，已拒绝执行"
+    if not text:
+        return merged, kept, None
+    flags = ""
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key == "GOFLAGS":
+            flags = value
+    if not flags:
+        return merged, kept, None
+    # An empty assignment would hide the file from `commands_go_will_run`.
+    kept = [item for item in kept if not item.startswith("GOFLAGS=")]
+    merged.pop("GOFLAGS", None)
+    merged["GOFLAGS"] = flags
+    return merged, kept, None
+
+
 def _go_reason(
     words: Sequence[str],
     assignments: Sequence[str],
@@ -1715,8 +1780,20 @@ def _go_reason(
     parent: Dict[str, str],
 ) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
-    from tiancode.tools.hidden_exec import commands_go_will_run
+    from tiancode.tools.hidden_exec import (
+        _GO_EXEC_COMMANDS,
+        _GO_TOOL_COMMANDS,
+        _go_subcommand,
+        commands_go_will_run,
+    )
 
+    sub, _go_args = _go_subcommand(words)
+    if sub in _GO_TOOL_COMMANDS or sub in _GO_EXEC_COMMANDS:
+        merged, file_assignments, error = _goenv_goflags(assignments, cwd, parent)
+        if error:
+            return error
+        parent = merged
+        assignments = file_assignments
     for extra in commands_go_will_run(words, assignments, parent):
         if is_dangerous_command(extra):
             return "go 会执行高危命令，已拒绝执行"
@@ -2015,7 +2092,13 @@ def _cmake_bracket(text: str, index: int) -> Optional[int]:
     return end + len(closer)
 
 
-def _cargo_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+def _cargo_reason(
+    words: Sequence[str],
+    cwd: Path,
+    root: Path,
+    assignments: Sequence[str],
+    parent: Dict[str, str],
+) -> Optional[str]:
     sub, manifest = _cargo_subcommand(words)
     if sub not in _CARGO_WRAPPER and sub not in _CARGO_RUNNER:
         return None
@@ -2054,6 +2137,19 @@ def _cargo_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
             wrappers.append(wrapper)
         if runner is not None:
             runners.append(runner)
+    # `RUSTC_WRAPPER` replaces the configured wrapper, and an empty value
+    # turns it off, even when `CARGO_BUILD_RUSTC_WRAPPER` names one.
+    # That second variable is the config key's own environment form. An
+    # empty value turns the file off too, and it loses to `RUSTC_WRAPPER`.
+    from tiancode.tools.hidden_exec import _env_override
+
+    chosen_wrapper = _env_override("RUSTC_WRAPPER", assignments, parent)
+    if chosen_wrapper is not None:
+        wrappers = [chosen_wrapper] if chosen_wrapper.strip() else []
+    else:
+        build_wrapper = _env_override("CARGO_BUILD_RUSTC_WRAPPER", assignments, parent)
+        if build_wrapper is not None:
+            wrappers = [build_wrapper] if build_wrapper.strip() else []
     if sub in _CARGO_WRAPPER:
         for value in wrappers:
             reason = _cargo_value_reason(value, cwd, root, "rustc-wrapper")
@@ -2137,6 +2233,197 @@ def _cargo_config_files(start: Path, root: Path) -> List[Path]:
             break
         current = parent
     return found
+
+
+_COMPILER_QUERY = frozenset({
+    "--version", "-dumpmachine", "-dumpversion", "-dumpfullversion",
+    "--help", "-help", "-###",
+})
+_COMPILER_VALUES = frozenset({
+    "-o", "-I", "-L", "-D", "-U", "-x", "-include", "-imacros", "-isystem",
+    "-idirafter", "-iprefix", "-iwithprefix", "-iwithprefixbefore", "-isysroot",
+    "-imultilib", "-aux-info", "-MF", "-MT", "-MQ", "-wrapper", "-specs",
+    "-std", "--sysroot", "-T", "-Xlinker", "-Xpreprocessor", "-Xassembler",
+})
+_COMPILER_MODE = {"-E": "e", "-S": "s", "-c": "c"}
+
+
+def _compiler_kind(program: str) -> str:
+    """`gcc`, `g++`, or `clang` when this argv0 is one of those drivers."""
+    name = program.lower()
+    if name in {"clang", "clang++"} or name.startswith(("clang-", "clang++-")):
+        return "clang"
+    if name in {"g++"} or name.startswith("g++-") or name.endswith("-g++"):
+        return "g++"
+    if name in {"gcc"} or name.startswith("gcc-") or name.endswith("-gcc"):
+        return "gcc"
+    return ""
+
+
+def _compiler_prefix(raw: str) -> str:
+    """Directory prefix gcc and clang actually search.
+
+    Both `-Bdir` and `-Bdir/` find `dir/cc1`. `COMPILER_PATH` entries do too.
+    A trailing slash is added when the argument did not bring one.
+    """
+    text = raw.strip().strip("'\"")
+    if text and not text.endswith("/"):
+        text += "/"
+    return text
+
+
+def _compiler_scan(words: Sequence[str]) -> Tuple[bool, str, List[str], bool]:
+    """`(query, mode, -B prefixes, has_input)`.
+
+    `mode` is `e`, `s`, `c`, or `link`. The last of `-E`, `-S`, and `-c`
+    wins. `--version`, `-dumpmachine`, `-dumpversion`, `--help`, and `-###`
+    were proved not to run a prefixed program, even when a source file is
+    also named. No positional input was proved not to run one either. `-`
+    is the stdin source and does run `cc1`.
+    """
+    prefixes: List[str] = []
+    mode = "link"
+    query = False
+    has_input = False
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            has_input = has_input or any(
+                item == "-" or not item.startswith("-") for item in words[index + 1 :]
+            )
+            break
+        if word in _COMPILER_QUERY or word.startswith("--help="):
+            query = True
+            index += 1
+            continue
+        if word in _COMPILER_MODE:
+            mode = _COMPILER_MODE[word]
+            index += 1
+            continue
+        if word.startswith("-B") and word != "-B":
+            prefixes.append(_compiler_prefix(word[2:]))
+            index += 1
+            continue
+        if word == "-B":
+            index += 1
+            if index < len(words):
+                prefixes.append(_compiler_prefix(words[index]))
+            index += 1
+            continue
+        name, eq, _value = word.partition("=")
+        if word.startswith("-") and word != "-":
+            if not eq and name in _COMPILER_VALUES:
+                index += 2
+                continue
+            index += 1
+            continue
+        has_input = True
+        index += 1
+    return query, mode, prefixes, has_input
+
+
+def _compiler_tools(kind: str, mode: str) -> List[str]:
+    """Programs this driver execs from a prefix for this stopping mode.
+
+    `gcc -E` and `-S` run `cc1` only. `-c` adds `as`. A link adds
+    `collect2`. `g++` uses `cc1plus` in place of `cc1`. `clang -B` and
+    `COMPILER_PATH` run `ld`, and only when linking.
+    """
+    if kind == "clang":
+        return ["ld"] if mode == "link" else []
+    compiler = "cc1plus" if kind == "g++" else "cc1"
+    if mode in {"e", "s"}:
+        return [compiler]
+    if mode == "c":
+        return [compiler, "as"]
+    return [compiler, "as", "collect2"]
+
+
+def _compiler_will_run(path: Path) -> bool:
+    """True when the driver would exec this path and not keep searching.
+
+    A non-executable file is skipped. That was proved: `cc1` without the
+    execute bit did not run, and the real compiler still did.
+    """
+    try:
+        if path.is_symlink():
+            return os.access(path, os.X_OK)
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    return _executable(path)
+
+
+def _prefixed_tool(prefix: str, tool: str, cwd: Path) -> Path:
+    path = Path(prefix + tool)
+    if not path.is_absolute():
+        return cwd / path
+    return path
+
+
+def _compiler_tool_reason(path: Path, root: Path) -> Optional[str]:
+    from tiancode.core.path_safety import is_shared_hardlink
+
+    if path.is_symlink() or is_shared_hardlink(path):
+        if _placed_under(root, path):
+            return "编译器前缀里的程序是符号链接，已拒绝执行"
+        return None
+    text, error = _read_trusted(path)
+    if error:
+        if _placed_under(root, path):
+            return "编译器前缀里的程序无法作为普通文件读取，已拒绝执行"
+        return None
+    if text and "\x00" not in text[:1024] and _text_runs_danger(text):
+        return "编译器前缀里的程序含高危命令，已拒绝执行"
+    return None
+
+
+def _placed_under(root: Path, path: Path) -> bool:
+    """True when the path's own name, not its symlink target, is in the workspace."""
+    try:
+        path.absolute().relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _compiler_prefix_reason(
+    kind: str,
+    words: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
+    from tiancode.tools.hidden_exec import _env_override
+
+    query, mode, prefixes, has_input = _compiler_scan(words)
+    if query or not has_input:
+        return None
+    search = list(prefixes)
+    raw_path = _env_override("COMPILER_PATH", assignments, parent) or ""
+    for part in raw_path.split(os.pathsep):
+        if part.strip():
+            search.append(_compiler_prefix(part))
+    if not search:
+        return None
+    for tool in _compiler_tools(kind, mode):
+        chosen: Optional[Path] = None
+        for prefix in search:
+            if not prefix:
+                continue
+            path = _prefixed_tool(prefix, tool, cwd)
+            if _compiler_will_run(path):
+                chosen = path
+                break
+        if chosen is None:
+            continue
+        reason = _compiler_tool_reason(chosen, root)
+        if reason:
+            return reason
+    return None
 
 
 def _perl_reason(

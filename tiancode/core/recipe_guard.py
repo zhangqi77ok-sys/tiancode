@@ -19,7 +19,11 @@ already in the working directory. `$(wildcard)`, secondary expansion, and a
 prerequisite that itself has to be built are not modeled. `$(shell)` inside a
 recursive variable is checked when that variable is expanded into a recipe
 that would run, and immediately when the assignment or `$(eval)` runs while
-the file is read.
+the file is read. Make runs those functions and recipe lines through `SHELL`.
+A command-line `SHELL` replaces the makefile, including for `$(shell)` while
+the file is read; `make -n` still does not start a recipe. The environment
+`SHELL` is ignored. When a target has no recipe and `target.c` or `target.o`'s
+`stem.c` is already in the directory, the built-in C rule runs `$(CC)`.
 """
 
 from __future__ import annotations
@@ -55,7 +59,8 @@ class _MakeFile:
     rules: Dict[str, _Rule] = field(default_factory=dict)
     patterns: List[tuple] = field(default_factory=list)
     includes: List[str] = field(default_factory=list)
-    immediate_shells: List[str] = field(default_factory=list)
+    # `(SHELL at the moment make expands it, body)`. Command-line SHELL wins later.
+    immediate_shells: List[tuple] = field(default_factory=list)
     suffix_ops: List[List[str]] = field(default_factory=list)
     default_goal: str = ""
 
@@ -265,9 +270,9 @@ def _expand_function(
     if name == "shell":
         if read and parsed is not None:
             command = rest.strip()
-            if command:
-                parsed.immediate_shells.append(command)
-            parsed.immediate_shells.extend(_shell_bodies(rest))
+            bodies = [command] if command else []
+            bodies.extend(_shell_bodies(rest))
+            _note_immediate(parsed, variables, bodies)
             return ""
         return "$(" + inner + ")"
     if name == "eval" and read and pending is not None:
@@ -451,7 +456,9 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 if raw_line.strip() == "endef":
                     parsed.variables[in_define] = "\n".join(define_lines)
                     if define_op in {":=", "::=", "!="}:
-                        parsed.immediate_shells.extend(_shell_bodies(parsed.variables[in_define]))
+                        _note_immediate(
+                            parsed, parsed.variables, _shell_bodies(parsed.variables[in_define]),
+                        )
                     in_define = ""
                     define_lines = []
                 else:
@@ -503,8 +510,7 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                     name, op, value = specific
                     if op == "!=":
                         value = _expand_make(value, parsed.variables)
-                        parsed.immediate_shells.append(value.strip())
-                        parsed.immediate_shells.extend(_shell_bodies(value))
+                        _note_immediate(parsed, parsed.variables, [value, *_shell_bodies(value)])
                     elif op in {":=", "::="}:
                         value = _expand_make(
                             value, parsed.variables, read=True, parsed=parsed, pending=pending,
@@ -537,8 +543,7 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 name, op, value = assigned
                 if op == "!=":
                     value = _expand_make(value, parsed.variables)
-                    parsed.immediate_shells.append(value.strip())
-                    parsed.immediate_shells.extend(_shell_bodies(value))
+                    _note_immediate(parsed, parsed.variables, [value, *_shell_bodies(value)])
                 elif op in {":=", "::="}:
                     value = _expand_make(
                         value, parsed.variables, read=True, parsed=parsed, pending=pending,
@@ -701,6 +706,79 @@ def _recipe_text(line: str) -> str:
     return text
 
 
+def _note_immediate(parsed: _MakeFile, variables: Dict[str, str], bodies: Sequence[str]) -> None:
+    """Remember `$(shell)` bodies with the SHELL make had expanded so far.
+
+    A later makefile line does not change a function that already ran. The
+    command line is applied when the bodies are checked, because it overrides
+    every assignment in the file.
+    """
+    shell = variables.get("SHELL", "")
+    for body in bodies:
+        text = body.strip()
+        if text:
+            parsed.immediate_shells.append((shell, text))
+
+
+def _command_value(command_line: Dict[str, str], variables: Dict[str, str], name: str) -> Optional[str]:
+    """The command-line assignment, otherwise the makefile value.
+
+    None means neither set it. An empty command-line value is still set:
+    make uses that empty string instead of the makefile.
+    """
+    if name in command_line:
+        return command_line[name]
+    if name in variables:
+        return variables[name]
+    return None
+
+
+def _placed_in(root: Path, path: Path) -> bool:
+    """True when this path's own name is inside the workspace. Symlinks stay put."""
+    try:
+        path.absolute().relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _make_program_reason(program: str, directory: Path, root: Path, what: str) -> Optional[str]:
+    """Refuse when make will exec `program` and that program is dangerous.
+
+    `/bin/sh` is a symlink and stays allowed. A bare name is a PATH search,
+    not a file in this directory. A workspace symlink is not followed.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    text = program.strip()
+    if not text:
+        return None
+    if is_dangerous_command(text):
+        return f"make 的 {what} 会执行高危命令，已拒绝执行"
+    if "/" not in text:
+        return None
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = directory / path
+    from tiancode.core.launch_guard import _read_trusted, _text_runs_danger
+    from tiancode.core.path_safety import is_shared_hardlink
+
+    if path.is_symlink() or is_shared_hardlink(path):
+        if _placed_in(root, path):
+            return f"make 的 {what} 是符号链接，已拒绝执行"
+        return None
+    if not path.is_file():
+        return None
+    body, error = _read_trusted(path)
+    if error:
+        if _placed_in(root, path):
+            return f"make 的 {what} 无法作为普通文件读取，已拒绝执行"
+        return None
+    if body and "\x00" not in body[:1024] and _text_runs_danger(body):
+        return f"make 的 {what} 脚本含高危命令，已拒绝执行"
+    return None
+
+
 def _dangerous_recipe(text: str) -> bool:
     from tiancode.tools.execution import is_dangerous_command
 
@@ -712,18 +790,41 @@ def _dangerous_recipe(text: str) -> bool:
     return any(is_dangerous_command(body) for body in _shell_bodies(command))
 
 
+def _builtin_c_variable(target: str, directory: Path) -> str:
+    """`CC` when GNU make's built-in C rule would build this target.
+
+    The source has to already be in the working directory. A target named
+    `hello.c` is that source, not a link step. No other built-in catalog is
+    modeled: `make CC=... hello` with `hello.c` present was proved, and an
+    `echo` recipe named `all` does not consult `CC`.
+    """
+    if target.endswith(".c"):
+        return ""
+    if _prereq_present(directory, target + ".c"):
+        return "CC"
+    if target.endswith(".o") and _prereq_present(directory, target[:-2] + ".c"):
+        return "CC"
+    return ""
+
+
 def _check_make_targets(
     parsed: _MakeFile,
     targets: Sequence[str],
     *,
     run_recipes: bool,
     directory: Path,
+    root: Path,
+    command_line: Dict[str, str],
 ) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
 
-    for body in parsed.immediate_shells:
+    for used, body in parsed.immediate_shells:
         if is_dangerous_command(body):
             return "Makefile 在读取时会执行高危 $(shell)，已拒绝执行"
+        shell = command_line["SHELL"] if "SHELL" in command_line else used
+        reason = _make_program_reason(shell, directory, root, "SHELL")
+        if reason:
+            return reason
     if not run_recipes:
         return None
     pending = [target for target in targets if target]
@@ -741,15 +842,33 @@ def _check_make_targets(
             recipe_rule = _suffix_rule(parsed, target, directory)
         rule = explicit or recipe_rule
         if rule is None:
+            variable = _builtin_c_variable(target, directory)
+            if variable:
+                chosen = _command_value(command_line, parsed.variables, variable) or ""
+                reason = _make_program_reason(chosen, directory, root, variable)
+                if reason:
+                    return reason
+                shell = _command_value(command_line, parsed.variables, "SHELL") or ""
+                reason = _make_program_reason(shell, directory, root, "SHELL")
+                if reason:
+                    return reason
             continue
         if recipe_rule is not None:
             variables = {**parsed.variables, **rule.local, **recipe_rule.local}
+            runs_shell = False
             for recipe in recipe_rule.recipes:
                 expanded = _expand_make(recipe, variables)
                 if _dangerous_recipe(expanded):
                     return f"Makefile 目标 {target} 的配方含高危命令，已拒绝执行"
+                if _recipe_text(expanded):
+                    runs_shell = True
                 for match in _MAKE_RECURSE.finditer(expanded):
                     pending.append(match.group(1))
+            if runs_shell:
+                shell = _command_value(command_line, variables, "SHELL") or ""
+                reason = _make_program_reason(shell, directory, root, "SHELL")
+                if reason:
+                    return reason
         pending.extend(item for item in rule.prereqs if "%" not in item)
     return None
 
@@ -762,6 +881,7 @@ class _MakeInvoke:
     dry_run: bool
     evals: List[str]
     overrides: Dict[str, str]
+    command_line: Dict[str, str]
 
 
 _STDIN_MAKEFILE = re.compile(r"^(?:-|/dev/stdin|/dev/fd/\d+|/proc/self/fd/\d+)$")
@@ -783,6 +903,7 @@ def _parse_make_argv(words: Sequence[str], cwd: Path, root: Path) -> tuple:
     dry_run = False
     evals: List[str] = []
     overrides: Dict[str, str] = {}
+    command_line: Dict[str, str] = {}
     index = 1
     while index < len(words):
         word = words[index]
@@ -792,6 +913,9 @@ def _parse_make_argv(words: Sequence[str], cwd: Path, root: Path) -> tuple:
         assigned = _command_assignment(word)
         if assigned is not None:
             name, op, value = assigned
+            # The last command-line assignment wins over the makefile. `:=`
+            # and `=` were both proved for SHELL.
+            command_line[name] = value
             # `:=` and `!=` run while make reads the command line, before any
             # target. A recursive `=` waits until a recipe expands it.
             if op in {":=", "::=", "!="}:
@@ -858,7 +982,7 @@ def _parse_make_argv(words: Sequence[str], cwd: Path, root: Path) -> tuple:
             continue
         targets.append(word)
         index += 1
-    return _MakeInvoke(directory, files, targets, dry_run, evals, overrides), None
+    return _MakeInvoke(directory, files, targets, dry_run, evals, overrides, command_line), None
 
 
 def _command_assignment(word: str) -> Optional[tuple]:
@@ -1002,6 +1126,8 @@ def _absorb_make_flags(text: str, invoke: _MakeInvoke, cwd: Path, root: Path) ->
     if extra is None:
         return None
     invoke.evals.extend(extra.evals)
+    for name, value in extra.command_line.items():
+        invoke.command_line.setdefault(name, value)
     for name, value in extra.overrides.items():
         if name in {"MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES"}:
             continue
@@ -1082,10 +1208,16 @@ def _make_block(
         if old and len(rule.recipes) > old:
             rule.recipes = rule.recipes[old:]
     if not chosen and not parsed.immediate_shells and not any(rule.recipes for rule in parsed.rules.values()):
-        return None
+        if not invoke.targets:
+            return None
     targets = invoke.targets or ([parsed.default_goal] if parsed.default_goal else [])
     return _check_make_targets(
-        parsed, targets, run_recipes=not invoke.dry_run, directory=invoke.directory,
+        parsed,
+        targets,
+        run_recipes=not invoke.dry_run,
+        directory=invoke.directory,
+        root=root,
+        command_line=invoke.command_line,
     )
 
 
