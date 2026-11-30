@@ -831,6 +831,27 @@ def _unwrap_leading_wrappers(text: str) -> str:
     return " ".join(words)
 
 
+def _command_path_basenames(text: str) -> str:
+    """Rewrite a program path token. `/usr/bin/sudo` is `sudo`.
+
+    Only a token that is itself a path is rewritten. A code word that merely
+    contains a slash stays as written.
+    """
+    rebuilt: List[str] = []
+    changed = False
+    for word in text.split():
+        if word.startswith(("/", "./", "../", "~/")) and "/" in word:
+            name = Path(word).name
+            if name and name != word:
+                changed = True
+                rebuilt.append(name)
+                continue
+        rebuilt.append(word)
+    if not changed:
+        return text
+    return " ".join(rebuilt)
+
+
 def _basename_words(text: str) -> str:
     """Match `/usr/bin/sudo` with the same rule as `sudo`."""
     rebuilt: List[str] = []
@@ -1566,6 +1587,9 @@ def is_dangerous_command(command: str | List[str], *, _depth: int = 0) -> bool:
     launcher. `env -C` and `stdbuf --output` take a value, then the command.
     `go -toolexec` and `go test`/`go run -exec` are the program they exec.
     Signing uses `gpg.program`, `gpg.ssh.program`, or `gpg.x509.program`.
+    `gpg.ssh.defaultKeyCommand` runs for an ssh signature with no signing key.
+    `GIT_SSH_COMMAND` and `GIT_SSH` replace `core.sshCommand`. `git://` runs
+    `core.gitProxy`. `grep -O` and a colored `add -p` / `commit -p` run a shell.
     `commit --trailer` and `interpret-trailers --trailer` run `trailer.*.cmd`.
     `difftool.<tool>.cmd` runs when the difftool prompt is off.
     `git filter-branch` filters and the editors behind `git config --edit`,
@@ -1633,6 +1657,13 @@ def is_dangerous_command(command: str | List[str], *, _depth: int = 0) -> bool:
             return True
     patterns = (*DANGEROUS_PATTERNS, *_EXTRA_DANGEROUS_PATTERNS)
     texts = _match_candidates(raw) if _depth == 0 else [raw]
+    if _depth != 0:
+        # A nested check is one command, not a fresh shell parse. A program
+        # path still has to match: git execs `/usr/bin/sudo` as sudo. Quote
+        # stripping stays at depth 0 so a code string is not rewritten.
+        based = _command_path_basenames(raw)
+        if based and based not in texts:
+            texts.append(based)
     for text in texts:
         for pattern in patterns:
             if re.search(pattern, text, re.IGNORECASE):

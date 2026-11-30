@@ -25,8 +25,14 @@ for `tar.gz`, `tgz`, and `zip`. Verifying a signature runs `gpg.program`.
 `mergetool.<tool>.cmd` runs when its prompt is off. `credential fill` runs
 `GIT_ASKPASS` or `core.askPass`. `web--browse` runs `browser.<tool>.cmd`.
 `log`/`show`/`format-patch`/`whatchanged`/`stash show` run an external diff
-when `--ext-diff` is set. A pipe whose program
-is not in the text (`sed e`, `.shell` with no command, `pic -U`) is unseen.
+when `--ext-diff` is set. `GIT_SSH_COMMAND` replaces `core.sshCommand`, and
+`GIT_SSH` is the program when neither is set. `archive --remote` uses that
+program only for an ssh URL. `core.gitProxy` / `GIT_PROXY_COMMAND` is the
+program `git://` contacts. `gpg.ssh.defaultKeyCommand` runs when an ssh
+signature has no signing key. `grep -O` and `interactive.diffFilter` are
+shells. A local `remote.<name>.uploadpack` / `receivepack` is a shell.
+A pipe whose program is not in the text (`sed e`, `.shell` with no command,
+`pic -U`) is unseen.
 The caller checks each returned string with the same danger rules. This is
 not a language parser.
 """
@@ -64,15 +70,24 @@ _GIT_BUILTINS = frozenset({
     "worktree", "write-tree",
 })
 # Proved to invoke core.fsmonitor. A later git command is not assumed.
+# `show` and `log` were proved not to. `stash list` was not, but `stash`
+# stays because `stash push` was.
 _GIT_FS_COMMANDS = frozenset({
     "status", "diff", "checkout", "ls-files", "stash", "merge", "commit",
-    "add", "reset", "restore", "rebase",
+    "add", "reset", "restore", "rebase", "update-index", "diff-files",
+    "diff-index", "grep", "blame", "annotate", "checkout-index", "mv", "rm",
 })
 # The value is only refused when it is itself dangerous, so a local fetch
 # that would not have called ssh is an acceptable extra block.
 _GIT_SSH_COMMANDS = frozenset({
     "ls-remote", "fetch", "pull", "push", "clone", "submodule",
+    "fetch-pack", "send-pack",
 })
+# `git://` runs core.gitProxy on this machine. ssh and https do not.
+_GIT_PROXY_COMMANDS = frozenset({
+    "ls-remote", "fetch", "pull", "clone", "fetch-pack",
+})
+_LOCAL_HELPER_COMMANDS = frozenset({"fetch", "pull", "ls-remote", "push"})
 _GIT_CONFIG_READS = frozenset({
     "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color",
     "--get-colorbool", "--unset", "--unset-all", "--list", "-l", "--edit", "-e",
@@ -166,6 +181,7 @@ def commands_git_will_run(
     file_config: Optional[Dict[str, str]] = None,
     parent_env: Optional[Dict[str, str]] = None,
     credential_helpers: Optional[Sequence[str]] = None,
+    default_remote: str = "",
 ) -> List[str]:
     """Shell strings this git argv would execute.
 
@@ -178,7 +194,9 @@ def commands_git_will_run(
     if not words or _basename(words[0]) != "git":
         return []
     config = effective_git_config(words, assignments, file_config, parent_env)
-    found = _triggered_git_commands(config, words, assignments, parent_env or {})
+    found = _triggered_git_commands(
+        config, words, assignments, parent_env or {}, default_remote
+    )
     found.extend(_credential_shells(words, list(credential_helpers or [])))
     found.extend(_planted_git_commands(words))
     return [item for item in found if item.strip()]
@@ -1581,11 +1599,348 @@ def _trailer_commands(words: Sequence[str], config: Dict[str, str]) -> List[str]
     return found
 
 
+def _resolved_ssh_command(
+    config: Dict[str, str],
+    assignments: Sequence[str],
+    parent_env: Dict[str, str],
+) -> str:
+    """The local ssh program. `GIT_SSH_COMMAND` wins, even when it is empty.
+
+    An empty `GIT_SSH_COMMAND` does not fall through to `core.sshCommand` or
+    `GIT_SSH`. `GIT_SSH` is a single program, used only when the command
+    variable is unset. `core.sshCommand` is the shell string in between.
+    """
+    override = _env_override("GIT_SSH_COMMAND", assignments, parent_env)
+    if override is not None:
+        return override.strip()
+    configured = config.get("core.sshcommand", "").strip()
+    if configured:
+        return configured
+    program = _env_override("GIT_SSH", assignments, parent_env)
+    if program is not None:
+        return program.strip()
+    return ""
+
+
+def _archive_uses_ssh(words: Sequence[str]) -> bool:
+    """`git archive --remote` talks ssh only for an ssh URL.
+
+    A path, `file://`, and a missing `--remote` were proved not to run
+    `GIT_SSH_COMMAND`. `ssh://` and `git@host:path` do.
+    """
+    if _git_subcommand(words) != "archive":
+        return False
+    remote = ""
+    args = _git_args(words)
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            break
+        name, eq, value = word.partition("=")
+        if name == "--remote":
+            remote = value if eq else (args[index + 1] if index + 1 < len(args) else "")
+            break
+        index += 1
+    return _ssh_transport(remote)
+
+
+def _ssh_transport(url: str) -> bool:
+    text = url.strip()
+    if not text:
+        return False
+    lower = text.lower()
+    if lower.startswith("ssh://") or lower.startswith("git+ssh://"):
+        return True
+    if "://" in text:
+        return False
+    return _scp_style(text)
+
+
+def _scp_style(token: str) -> bool:
+    """`git@host:path` and `github.com:user/repo`. A refspec has no dot or `@`."""
+    if not token or "://" in token or ":" not in token:
+        return False
+    left = token.split(":", 1)[0]
+    return "@" in left or "." in left
+
+
+def _local_transport(url: str) -> bool:
+    """A path or `file://` URL. Git execs upload-pack / receive-pack locally."""
+    text = url.strip()
+    if not text:
+        return False
+    if text.lower().startswith("file://"):
+        return True
+    if "://" in text or _scp_style(text):
+        return False
+    return True
+
+
+def _git_proxy_program(
+    words: Sequence[str],
+    config: Dict[str, str],
+    assignments: Sequence[str],
+    parent_env: Dict[str, str],
+    default_remote: str,
+) -> str:
+    """The program `git://` starts on this machine.
+
+    `GIT_PROXY_COMMAND` replaces `core.gitProxy`, and an empty value disables
+    it. `command for domain` runs only when the host ends with that domain.
+    A value with a space is not executed: git uses it as one program name.
+    https, ssh, and a local path do not start it.
+    """
+    if _git_subcommand(words) not in _GIT_PROXY_COMMANDS:
+        return ""
+    host = _git_protocol_host(words, config, default_remote)
+    if not host:
+        return ""
+    raw = _env_override("GIT_PROXY_COMMAND", assignments, parent_env)
+    if raw is None:
+        raw = config.get("core.gitproxy", "")
+    return _proxy_program(raw.strip(), host)
+
+
+def _git_protocol_host(words: Sequence[str], config: Dict[str, str], default_remote: str) -> str:
+    args = _git_args(words)
+    for word in args:
+        if word == "--":
+            break
+        host = _host_of_git_url(word)
+        if host:
+            return host
+    name, explicit, _override = _repository_and_override(args, _git_subcommand(words))
+    if explicit:
+        return _host_of_git_url(explicit)
+    remote = name or default_remote or "origin"
+    return _host_of_git_url(config.get(f"remote.{remote.lower()}.url", ""))
+
+
+def _host_of_git_url(url: str) -> str:
+    text = url.strip()
+    if not text.lower().startswith("git://"):
+        return ""
+    rest = text[6:].split("/", 1)[0]
+    if "@" in rest:
+        rest = rest.split("@", 1)[1]
+    if rest.startswith("[") and "]" in rest:
+        return rest[1 : rest.index("]")]
+    host, sep, port = rest.rpartition(":")
+    if sep and port.isdigit():
+        return host
+    return rest
+
+
+def _proxy_program(raw: str, host: str) -> str:
+    if not raw or not host:
+        return ""
+    program, marker, domain = raw.partition(" for ")
+    program = program.strip()
+    if not program or any(char.isspace() for char in program):
+        return ""
+    if marker and not host.endswith(domain.strip()):
+        return ""
+    return program
+
+
+def _ssh_default_key_command(words: Sequence[str], config: Dict[str, str]) -> str:
+    """`gpg.ssh.defaultKeyCommand` when an ssh signature has no signing key.
+
+    An empty `user.signingkey` still counts as set and was proved not to run
+    the command. OpenPGP and a commit that does not sign do not run it.
+    """
+    if not _git_will_sign(words, config):
+        return ""
+    if config.get("gpg.format", "").strip().lower() != "ssh":
+        return ""
+    if "user.signingkey" in config:
+        return ""
+    return config.get("gpg.ssh.defaultkeycommand", "").strip()
+
+
+def _interactive_diff_filter(words: Sequence[str], config: Dict[str, str]) -> str:
+    """The shell `git add -p` and `git commit -p` run when color is forced on.
+
+    `color.ui=always` was proved to run it on a non-tty. `true`, `auto`, and
+    `never` did not, and `color.interactive` did not change that. `add -i`,
+    `reset -p`, `checkout -p`, and `restore -p` did not run it. `add file`
+    does not either.
+    """
+    if config.get("color.ui", "").strip().lower() != "always":
+        return ""
+    if not _patch_edit(words):
+        return ""
+    return config.get("interactive.difffilter", "").strip()
+
+
+def _patch_edit(words: Sequence[str]) -> bool:
+    sub = _git_subcommand(words)
+    if sub not in {"add", "commit"}:
+        return False
+    # `commit -m` takes the rest of a short cluster. `add` has no such letter.
+    value_shorts = "mFcC" if sub == "commit" else ""
+    for word in _git_args(words):
+        if word == "--":
+            break
+        name = word.split("=", 1)[0]
+        if name in {"-p", "--patch"}:
+            return True
+        if word.startswith("-") and not word.startswith("--") and word != "-":
+            for char in word[1:]:
+                if char == "p":
+                    return True
+                if char in value_shorts:
+                    break
+    return False
+
+
+def _grep_pager(words: Sequence[str]) -> str:
+    """The shell `git grep -O` runs when a match is shown.
+
+    The pager is the text attached to `-O` or after `=`. A separate argument
+    was proved not to run. `--no-open-files-in-pager` clears an earlier one.
+    An empty pager is the default viewer, which is not a configured command.
+    """
+    if _git_subcommand(words) != "grep":
+        return ""
+    chosen = ""
+    for word in _git_args(words):
+        if word == "--":
+            break
+        name, eq, value = word.partition("=")
+        if name == "--open-files-in-pager":
+            chosen = value if eq else ""
+            continue
+        if name == "--no-open-files-in-pager":
+            chosen = ""
+            continue
+        if word.startswith("--") or not word.startswith("-") or word == "-":
+            continue
+        body = word[1:]
+        index = 0
+        while index < len(body):
+            char = body[index]
+            if char == "O":
+                chosen = body[index + 1 :]
+                break
+            # These short options consume the rest of the cluster.
+            if char in {"e", "f", "A", "B", "C"}:
+                break
+            index += 1
+    text = _plain(chosen).strip() if chosen else ""
+    return text
+
+
+def _remote_helper_command(words: Sequence[str], config: Dict[str, str], default_remote: str) -> str:
+    """The shell a local fetch or push runs instead of upload-pack / receive-pack.
+
+    `remote.<name>.uploadpack` runs for `fetch`, `pull`, and `ls-remote` when
+    that remote is a path or `file://`. `receivepack` runs for `push`, including
+    `--dry-run`. An ssh URL does not run either program on this machine.
+    `git fetch ../other` does not use `origin`'s program. `--upload-pack` and
+    `--receive-pack` replace the configured value.
+    """
+    sub = _git_subcommand(words)
+    if sub not in _LOCAL_HELPER_COMMANDS:
+        return ""
+    name, explicit, override = _repository_and_override(_git_args(words), sub)
+    if explicit and override is None:
+        return ""
+    remote = name or default_remote or "origin"
+    url = explicit or config.get(f"remote.{remote.lower()}.url", "").strip()
+    if not _local_transport(url):
+        return ""
+    if override is not None:
+        return override.strip()
+    kind = "receivepack" if sub == "push" else "uploadpack"
+    return config.get(f"remote.{remote.lower()}.{kind}", "").strip()
+
+
+_FETCH_VALUES = frozenset({
+    "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--jobs", "-j",
+    "--filter", "--negotiation-tip", "--refmap", "--server-option", "-o",
+    "--upload-pack", "--submodule-prefix",
+})
+_PULL_VALUES = _FETCH_VALUES | frozenset({
+    "--strategy", "-s", "--strategy-option", "-X", "--gpg-sign", "-S",
+})
+_LS_REMOTE_VALUES = frozenset({
+    "--upload-pack", "--sort", "--server-option", "-o",
+})
+_PUSH_VALUES = frozenset({
+    "--repo", "--receive-pack", "--exec", "--push-option", "-o",
+    "--recurse-submodules",
+})
+_PACK_FLAGS = frozenset({"--upload-pack", "--receive-pack", "--exec"})
+
+
+def _repository_and_override(args: Sequence[str], sub: str) -> Tuple[str, str, Optional[str]]:
+    """Remote name, an explicit URL, and a pack-program override.
+
+    None for the override means the flag was absent, so config still applies.
+    An explicit URL is a path, `file://`, or an ssh/http URL, not a remote name.
+    """
+    values = {
+        "fetch": _FETCH_VALUES,
+        "pull": _PULL_VALUES,
+        "ls-remote": _LS_REMOTE_VALUES,
+        "push": _PUSH_VALUES,
+    }.get(sub, frozenset())
+    override: Optional[str] = None
+    forced = ""
+    positional: List[str] = []
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            positional.extend(args[index + 1 :])
+            break
+        name, eq, value = word.partition("=")
+        if name in _PACK_FLAGS or name == "--repo":
+            if eq:
+                taken = value
+                index += 1
+            elif index + 1 < len(args):
+                taken = args[index + 1]
+                index += 2
+            else:
+                taken = ""
+                index += 1
+            if name == "--repo":
+                forced = taken
+            else:
+                # `--upload-pack='chmod 777 /'` keeps the quotes in one word.
+                override = _plain(taken)
+            continue
+        if word.startswith("-") and word != "-":
+            index += 2 if name in values and not eq and index + 1 < len(args) else 1
+            continue
+        positional.append(word)
+        index += 1
+    token = forced or (positional[0] if positional else "")
+    if not token:
+        return "", "", override
+    if _explicit_repository(token):
+        return "", token, override
+    return token, "", override
+
+
+def _explicit_repository(token: str) -> bool:
+    text = token.strip()
+    if not text:
+        return False
+    if "://" in text or _scp_style(text):
+        return True
+    return text.startswith(("/", ".", "~")) or "/" in text or text in {".", ".."}
+
+
 def _triggered_git_commands(
     config: Dict[str, str],
     words: Sequence[str],
     assignments: Sequence[str],
     parent_env: Dict[str, str],
+    default_remote: str = "",
 ) -> List[str]:
     sub = _git_subcommand(words)
     if not sub:
@@ -1594,9 +1949,21 @@ def _triggered_git_commands(
     monitor = config.get("core.fsmonitor", "")
     if monitor and sub in _GIT_FS_COMMANDS:
         found.append(monitor)
-    ssh = config.get("core.sshcommand", "")
-    if ssh and sub in _GIT_SSH_COMMANDS:
+    ssh = _resolved_ssh_command(config, assignments, parent_env)
+    if ssh and (sub in _GIT_SSH_COMMANDS or _archive_uses_ssh(words)):
         found.append(ssh)
+    proxy = _git_proxy_program(words, config, assignments, parent_env, default_remote)
+    if proxy:
+        found.append(proxy)
+    helper = _remote_helper_command(words, config, default_remote)
+    if helper:
+        found.append(helper)
+    pager = _grep_pager(words)
+    if pager:
+        found.append(pager)
+    diff_filter = _interactive_diff_filter(words, config)
+    if diff_filter:
+        found.append(diff_filter)
     if sub == "commit" and _commit_uses_editor(words):
         editor = _resolved_editor(config, assignments, parent_env)
         if editor:
@@ -1634,6 +2001,9 @@ def _triggered_git_commands(
     signing = _signing_program(words, config)
     if signing:
         found.append(signing)
+    default_key = _ssh_default_key_command(words, config)
+    if default_key:
+        found.append(default_key)
     found.extend(_trailer_commands(words, config))
     verify = _verify_program(words, config)
     if verify:

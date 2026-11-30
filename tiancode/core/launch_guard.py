@@ -169,12 +169,14 @@ def _git_reason(
     sub = _git_subcommand(words)
     if include_error and sub and sub not in {"version", "help"}:
         return include_error
+    default_remote = _upstream_remote(loaded, cwd) or "origin"
     for extra in commands_git_will_run(
         words,
         assignments,
         file_config=loaded,
         parent_env=parent,
         credential_helpers=helpers,
+        default_remote=default_remote,
     ):
         if is_dangerous_command(extra):
             return "git 的配置会执行高危命令，已拒绝执行"
@@ -216,10 +218,16 @@ def _git_attribute_reason(
     `switch`, `merge`, `rebase`, `cherry-pick`, `revert`, `pull`, and `am`
     run `smudge`. `stash pop`, `stash apply`, and `stash branch` do too.
     `worktree add` checks out unless `--no-checkout` is set. `checkout-index`
-    does when it is given a path, `-a`, or `--stdin`. `diff`, `show`, and
-    `log -p` run `textconv`. `blame` and `annotate` run it unless
-    `--no-textconv`. `grep --textconv` runs it; plain `grep` does not.
-    `whatchanged -p` does not. `diff.<name>.command` runs for `git diff`.
+    does when it is given a path, `-a`, or `--stdin`.     `diff`, `show`, and
+    `log -p` run `textconv`. `whatchanged -p` does too, including when a newer
+    git only accepts it with `--i-still-use-this`. `whatchanged` without
+    a patch and `format-patch` do not. `diff-index`, `diff-tree`, and
+    `diff-files` run it only with both `-p` and `--textconv`. `blame` and
+    `annotate` run it unless `--no-textconv`. `grep --textconv` runs it;
+    plain `grep` does not.
+    `cat-file --textconv` runs it. `cat-file --filters` runs `smudge`.
+    `cat-file -p`, `--batch`, and passing both conversion flags do not.
+    `diff.<name>.command` runs for `git diff`.
     `merge.<name>.driver` runs for `git merge`, `cherry-pick`, `rebase`,
     `am -3`, and `stash apply`/`pop`. A worktree `git diff` runs `clean`;
     `--cached` and a two-commit diff do not. `hash-object` runs `clean`
@@ -231,7 +239,12 @@ def _git_attribute_reason(
     version, so a dangerous process is refused for `status` as well.
     """
     from tiancode.tools.execution import is_dangerous_command
-    from tiancode.tools.hidden_exec import _git_args, _git_subcommand, effective_git_config
+    from tiancode.tools.hidden_exec import (
+        _git_args,
+        _git_subcommand,
+        _patch_requested,
+        effective_git_config,
+    )
 
     config = effective_git_config(words, assignments, file_config, parent)
     sub = _git_subcommand(words)
@@ -259,8 +272,21 @@ def _git_attribute_reason(
         smudge = True
     if sub == "sparse-checkout" and _sparse_checkout_writes(args):
         smudge = True
-    show_patch = sub in {"diff", "show"} or (sub == "log" and _log_shows_patch(args))
+    show_patch = sub in {"diff", "show"} or (
+        sub in {"log", "whatchanged"} and _log_shows_patch(args)
+    )
     textconv = show_patch or _blame_uses_textconv(sub, args) or _grep_uses_textconv(sub, args)
+    if (
+        sub in {"diff-index", "diff-tree", "diff-files"}
+        and _patch_requested(args)
+        and _explicit_textconv(args)
+    ):
+        textconv = True
+    cat_mode = _cat_file_conversion(args) if sub == "cat-file" else ""
+    if cat_mode == "smudge":
+        smudge = True
+    elif cat_mode == "textconv":
+        textconv = True
     # `diff.<name>.command` was proved for `git diff` only. `log --ext-diff`
     # runs `diff.external` and does not run the attribute command.
     external = sub == "diff"
@@ -339,6 +365,52 @@ def _blame_uses_textconv(sub: str, args: Sequence[str]) -> bool:
         elif name == "--no-textconv":
             disabled = True
     return not disabled
+
+
+def _explicit_textconv(args: Sequence[str]) -> bool:
+    """The last of `--textconv` / `--no-textconv`. Default is off for plumbing."""
+    enabled = False
+    for word in args:
+        if word == "--":
+            break
+        name = word.split("=", 1)[0]
+        if name == "--textconv":
+            enabled = True
+        elif name == "--no-textconv":
+            enabled = False
+    return enabled
+
+
+def _cat_file_conversion(args: Sequence[str]) -> str:
+    """`smudge` for `--filters`, `textconv` for `--textconv`, else nothing.
+
+    `--batch` does not run either. Passing both flags is an error and runs
+    neither. `-p` and a bare blob do not convert.
+    """
+    filters = False
+    textconv = False
+    batch = False
+    for word in args:
+        if word == "--":
+            break
+        name = word.split("=", 1)[0]
+        if name in {"--batch", "--batch-check"}:
+            batch = True
+        elif name == "--filters":
+            filters = True
+        elif name == "--no-filters":
+            filters = False
+        elif name == "--textconv":
+            textconv = True
+        elif name == "--no-textconv":
+            textconv = False
+    if batch or (filters and textconv):
+        return ""
+    if filters:
+        return "smudge"
+    if textconv:
+        return "textconv"
+    return ""
 
 
 def _grep_uses_textconv(sub: str, args: Sequence[str]) -> bool:
