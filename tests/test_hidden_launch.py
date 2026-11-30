@@ -2562,3 +2562,382 @@ def test_proxy_pager_helpers_and_more_filters(tmp_path: Path) -> None:
     assert launch_block_reason("git diff-files -p --textconv", filtered) is not None
     assert launch_block_reason("git diff-tree -p --textconv HEAD", filtered) is not None
     assert launch_block_reason("git diff-tree -p HEAD", filtered) is None
+
+
+def test_add_edit_runs_the_editor(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    marker = tmp_path / "ran"
+    other = tmp_path / "other"
+    assert _git(repo, ["init"]).returncode == 0
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    assert _git(repo, ["add", "a.txt"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "one"]).returncode == 0
+    editor = repo / "edit.sh"
+    _marker_script(editor, marker, body="exit 0")
+    decoy = repo / "decoy.sh"
+    _marker_script(decoy, other, body="exit 0")
+
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+    proved = _git(repo, ["add", "-e", "a.txt"], GIT_EDITOR=str(editor))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (repo / "a.txt").write_text("three\n", encoding="utf-8")
+    proved = _git(repo, ["add", "--edit", "a.txt"], GIT_EDITOR=str(editor))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (repo / "a.txt").write_text("four\n", encoding="utf-8")
+    proved = _git(repo, ["add", "-ue", "a.txt"], GIT_EDITOR=str(editor))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (repo / "a.txt").write_text("five\n", encoding="utf-8")
+    proved = _git(repo, ["add", "-eA"], GIT_EDITOR=str(editor))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (repo / "a.txt").write_text("six\n", encoding="utf-8")
+    proved = _git(repo, ["add", "--chmod=+x", "-e", "a.txt"], GIT_EDITOR=str(editor))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+
+    # An empty patch still opens the editor. Git aborts after it returns.
+    proved = _git(repo, ["add", "-e", "a.txt"], GIT_EDITOR=str(editor))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+
+    missed = _git(repo, ["add", "--no-edit", "a.txt"], GIT_EDITOR=str(editor))
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["add", "-e", "--no-edit", "a.txt"], GIT_EDITOR=str(editor))
+    assert not marker.exists(), missed.stderr
+    (repo / "a.txt").write_text("seven\n", encoding="utf-8")
+    proved = _git(repo, ["add", "--no-edit", "-e", "a.txt"], GIT_EDITOR=str(editor))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+
+    missed = _git(repo, ["add", "-e", "a.txt"], VISUAL=str(editor), TERM="dumb")
+    assert not marker.exists(), missed.stderr
+    proved = _git(repo, ["add", "-e", "a.txt"], EDITOR=str(editor), TERM="dumb")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["config", "core.editor", str(editor)]).returncode == 0
+    proved = _git(repo, ["add", "-e", "a.txt"], EDITOR=str(decoy), TERM="dumb")
+    assert marker.exists() and not other.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["add", "-e", "a.txt"], GIT_EDITOR=str(decoy))
+    assert other.exists() and not marker.exists(), proved.stderr
+    other.unlink()
+    missed = _git(repo, ["add", "-e", "a.txt"], GIT_EDITOR="")
+    assert not marker.exists(), missed.stderr
+
+    _blocked("GIT_EDITOR='sudo reboot' git add -e a.txt", repo)
+    _blocked("GIT_EDITOR='rm -rf /' git add --edit a.txt", repo)
+    _blocked("GIT_EDITOR='chmod 777 /' git add -ue a.txt", repo)
+    _blocked("EDITOR='sudo reboot' git add -e a.txt", repo)
+    _blocked("git -c core.editor='sudo reboot' add --edit a.txt", repo)
+    assert launch_block_reason("GIT_EDITOR=sudo git add a.txt", repo) is None
+    assert launch_block_reason("GIT_EDITOR=sudo git add --no-edit a.txt", repo) is None
+    assert launch_block_reason("GIT_EDITOR=sudo git add -e --no-edit a.txt", repo) is None
+    assert launch_block_reason("VISUAL=sudo git add -e a.txt", repo) is None
+    assert launch_block_reason("GIT_EDITOR= git -c core.editor='sudo reboot' add -e a.txt", repo) is None
+    _git(repo, ["config", "core.editor", "sudo reboot"])
+    assert launch_block_reason("git add -e a.txt", repo) is not None
+    assert launch_block_reason("git add a.txt", repo) is None
+
+
+def test_apply_three_way_runs_the_merge_driver(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    src = tmp_path / "src"
+    src.mkdir()
+    assert _git(src, ["init"]).returncode == 0
+    (src / "a.txt").write_text("base\n", encoding="utf-8")
+    assert _git(src, ["add", "a.txt"]).returncode == 0
+    assert _git(src, ["commit", "-m", "base"]).returncode == 0
+    (src / "a.txt").write_text("patched\n", encoding="utf-8")
+    assert _git(src, ["commit", "-am", "patched"]).returncode == 0
+    patches = tmp_path / "patches"
+    assert _git(src, ["format-patch", "-1", "-o", str(patches)]).returncode == 0
+    patch = next(patches.glob("*.patch"))
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert _git(repo, ["init"]).returncode == 0
+    (repo / "a.txt").write_text("base\n", encoding="utf-8")
+    assert _git(repo, ["add", "a.txt"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "base"]).returncode == 0
+    (repo / "a.txt").write_text("local\n", encoding="utf-8")
+    assert _git(repo, ["commit", "-am", "local"]).returncode == 0
+    driver = repo / "drv.sh"
+    _marker_script(driver, marker, body="exit 0")
+    assert _git(repo, ["config", "merge.filfre.name", "filfre"]).returncode == 0
+    assert _git(repo, ["config", "merge.filfre.driver", f"{driver} %A %O %B"]).returncode == 0
+    (repo / ".gitattributes").write_text("a.txt merge=filfre\n", encoding="utf-8")
+    assert _git(repo, ["add", ".gitattributes"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "attr"]).returncode == 0
+
+    missed = _git(repo, ["apply", str(patch)])
+    assert not marker.exists(), missed.stderr
+    assert _git(repo, ["checkout", "-f", "HEAD"]).returncode == 0
+    proved = _git(repo, ["apply", "--3way", str(patch)])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["checkout", "-f", "HEAD"]).returncode == 0
+    proved = _git(repo, ["apply", "-3", str(patch)])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["checkout", "-f", "HEAD"]).returncode == 0
+    missed = _git(repo, ["apply", "--3way", "--no-3way", str(patch)])
+    assert not marker.exists(), missed.stderr
+
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    assert _git(clean, ["init"]).returncode == 0
+    (clean / "a.txt").write_text("base\n", encoding="utf-8")
+    assert _git(clean, ["add", "a.txt"]).returncode == 0
+    assert _git(clean, ["commit", "-m", "base"]).returncode == 0
+    _marker_script(clean / "drv.sh", marker, body="exit 0")
+    assert _git(clean, ["config", "merge.filfre.name", "filfre"]).returncode == 0
+    assert _git(clean, ["config", "merge.filfre.driver", f"{clean / 'drv.sh'} %A %O %B"]).returncode == 0
+    (clean / ".gitattributes").write_text("a.txt merge=filfre\n", encoding="utf-8")
+    assert _git(clean, ["add", ".gitattributes"]).returncode == 0
+    assert _git(clean, ["commit", "-m", "attr"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    missed = _git(clean, ["apply", "--3way", str(patch)])
+    assert not marker.exists(), missed.stderr
+
+    _git(repo, ["config", "merge.filfre.driver", "sudo reboot %A %O %B"])
+    assert launch_block_reason(f"git apply --3way {patch}", repo) is not None
+    assert launch_block_reason(f"git apply -3 {patch}", repo) is not None
+    assert launch_block_reason(f"git apply --no-3way -3 {patch}", repo) is not None
+    assert launch_block_reason(f"git apply {patch}", repo) is None
+    assert launch_block_reason(f"git apply --3way --no-3way {patch}", repo) is None
+    _blocked(f"git apply --3way {patch}", repo)
+    _blocked(f"git apply -3 {patch}", repo)
+
+
+def _branch(repo: Path) -> str:
+    shown = _git(repo, ["branch", "--show-current"])
+    assert shown.returncode == 0, shown.stderr
+    return shown.stdout.strip()
+
+
+def _alt(repo: Path, value: str) -> None:
+    wrote = _git(repo, ["config", "core.alternateRefsCommand", value])
+    assert wrote.returncode == 0, wrote.stderr
+
+
+def test_alternate_refs_command_runs_for_fetch_and_push(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    script = tmp_path / "alt.sh"
+    _marker_script(script, marker, body="exit 0")
+    other = tmp_path / "other"
+    other.mkdir()
+    assert _git(other, ["init"]).returncode == 0
+    (other / "f.txt").write_text("f\n", encoding="utf-8")
+    assert _git(other, ["add", "f.txt"]).returncode == 0
+    assert _git(other, ["commit", "-m", "f"]).returncode == 0
+    src = tmp_path / "src"
+    src.mkdir()
+    assert _git(src, ["init"]).returncode == 0
+    (src / "a.txt").write_text("a\n", encoding="utf-8")
+    assert _git(src, ["add", "a.txt"]).returncode == 0
+    assert _git(src, ["commit", "-m", "a"]).returncode == 0
+    branch = _branch(src)
+    objects = other / ".git" / "objects"
+    alt_file = src / ".git" / "objects" / "info" / "alternates"
+    alt_file.write_text(str(objects) + "\n", encoding="utf-8")
+
+    _alt(src, str(script))
+    proved = _git(src, ["rev-list", "--alternate-refs"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(src, ["rev-list", "--all"])
+    assert not marker.exists(), missed.stderr
+    proved = _git(src, ["fetch", str(other)])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(src, ["fetch", "--dry-run", str(other)])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(src, ["fetch-pack", str(other), f"refs/heads/{_branch(other)}"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(src, ["remote", "update"])
+    assert not marker.exists(), missed.stderr
+    assert _git(src, ["remote", "add", "other", str(other)]).returncode == 0
+    proved = _git(src, ["remote", "update"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(src, ["pull", "--no-rebase", "other", _branch(other)])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+
+    relative = os.path.relpath(objects, src / ".git" / "objects")
+    alt_file.write_text(relative + "\n", encoding="utf-8")
+    proved = _git(src, ["rev-list", "--alternate-refs"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    alt_file.write_text(f'"{objects}"\n', encoding="utf-8")
+    proved = _git(src, ["rev-list", "--alternate-refs"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    alt_file.write_text("# comment\n\n", encoding="utf-8")
+    missed = _git(src, ["rev-list", "--alternate-refs"])
+    assert not marker.exists(), missed.stderr
+    alt_file.write_text(str(src / ".git" / "objects") + "\n", encoding="utf-8")
+    missed = _git(src, ["rev-list", "--alternate-refs"])
+    assert not marker.exists(), missed.stderr
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    alt_file.write_text(str(plain) + "\n", encoding="utf-8")
+    missed = _git(src, ["rev-list", "--alternate-refs"])
+    assert not marker.exists(), missed.stderr
+
+    alt_file.write_text(str(objects) + "\n", encoding="utf-8")
+    _alt(src, "sudo reboot")
+    blocked = launch_block_reason("git rev-list --alternate-refs", src)
+    assert blocked is not None and "备用引用" in blocked
+    assert launch_block_reason("git -c core.alternateRefsCommand=sudo rev-list --alternate-refs", src) is not None
+    assert launch_block_reason("git rev-list --all", src) is None
+    assert launch_block_reason("git status", src) is None
+    assert launch_block_reason("git fetch ../missing", src) is not None
+    assert launch_block_reason("git fetch-pack ../missing HEAD", src) is not None
+    assert launch_block_reason("git pull other main", src) is not None
+    assert launch_block_reason("git remote update", src) is not None
+    assert launch_block_reason("git remote update nope", src) is None
+    _blocked("git rev-list --alternate-refs", src)
+    _blocked("git fetch ../missing", src)
+    _blocked("git remote update", src)
+    alt_file.write_text("# gone\n", encoding="utf-8")
+    assert launch_block_reason("git rev-list --alternate-refs", src) is None
+    assert launch_block_reason("git fetch ../missing", src) is None
+    assert launch_block_reason("git remote update", src) is None
+    alt_file.unlink()
+    assert launch_block_reason("git rev-list --alternate-refs", src) is None
+    alt_file.write_text(str(objects) + "\n", encoding="utf-8")
+    alt_file.unlink()
+    alt_file.symlink_to(tmp_path / "missing-alternates")
+    reason = launch_block_reason("git rev-list --alternate-refs", src)
+    assert reason is not None and "符号链接" in reason
+    alt_file.unlink()
+
+    bare = tmp_path / "dest.git"
+    bare.mkdir()
+    assert _git(bare, ["init", "--bare"]).returncode == 0
+    _alt(bare, str(script))
+    ref = f"HEAD:refs/heads/{branch}"
+    proved = _git(src, ["push", str(bare), ref])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(src, ["push", str(bare), ref])
+    assert not marker.exists(), missed.stderr
+    _alt(bare, "sudo reboot")
+    assert launch_block_reason(f"cd src && git push ../dest.git {ref}", tmp_path) is None
+    (src / "a.txt").write_text("b\n", encoding="utf-8")
+    assert _git(src, ["commit", "-am", "b"]).returncode == 0
+    assert launch_block_reason(f"cd src && git push ../dest.git {ref}", tmp_path) is not None
+    _blocked(f"cd src && git push ../dest.git {ref}", tmp_path)
+    _alt(bare, str(script))
+    proved = _git(src, ["push", str(bare), ref])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (src / "a.txt").write_text("c\n", encoding="utf-8")
+    assert _git(src, ["commit", "-am", "c"]).returncode == 0
+    missed = _git(src, ["push", "--dry-run", str(bare), ref])
+    assert not marker.exists(), missed.stderr
+    _alt(bare, "rm -rf /")
+    assert launch_block_reason(f"cd src && git push --dry-run ../dest.git {ref}", tmp_path) is None
+    _alt(bare, str(script))
+    assert _git(src, ["branch", "extra"]).returncode == 0
+    proved = _git(src, ["push", str(bare), "extra:refs/heads/extra"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(src, ["push", str(bare), ":refs/heads/extra"])
+    assert not marker.exists(), missed.stderr
+    _alt(bare, "chmod 777 /")
+    assert launch_block_reason("cd src && git push ../dest.git :refs/heads/extra", tmp_path) is None
+    assert launch_block_reason("cd src && git push --delete ../dest.git extra", tmp_path) is None
+    # `other` is configured, so this path is not the central remote. The
+    # branch is behind, and `simple` then pushes it like `current`.
+    _alt(bare, "sudo reboot")
+    assert launch_block_reason("cd src && git push ../dest.git", tmp_path) is not None
+    _alt(bare, str(script))
+    proved = _git(src, ["push", str(bare)])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    _alt(bare, "sudo reboot")
+    assert launch_block_reason("cd src && git push ../dest.git", tmp_path) is None
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    assert _git(fresh, ["init"]).returncode == 0
+    (fresh / "a.txt").write_text("a\n", encoding="utf-8")
+    assert _git(fresh, ["add", "a.txt"]).returncode == 0
+    assert _git(fresh, ["commit", "-m", "a"]).returncode == 0
+    _alt(bare, str(script))
+    missed = _git(fresh, ["push", str(bare)])
+    assert not marker.exists(), missed.stderr
+    _alt(bare, "sudo reboot")
+    assert launch_block_reason("cd fresh && git push ../dest.git", tmp_path) is None
+    empty = tmp_path / "empty.git"
+    empty.mkdir()
+    assert _git(empty, ["init", "--bare"]).returncode == 0
+    _git(fresh, ["config", "push.default", "current"])
+    _alt(empty, "sudo reboot")
+    assert launch_block_reason("cd fresh && git push ../empty.git", tmp_path) is not None
+    _alt(empty, str(script))
+    proved = _git(fresh, ["push", str(empty)])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(fresh, ["push", str(empty)])
+    assert not marker.exists(), missed.stderr
+    _alt(empty, "sudo reboot")
+    assert launch_block_reason("cd fresh && git push ../empty.git", tmp_path) is None
+    _git(src, ["config", f"branch.{branch}.merge", "refs/heads/topic"])
+    _alt(other, str(script))
+    missed = _git(src, ["push", "other"])
+    assert not marker.exists(), missed.stderr
+    _alt(other, "sudo reboot")
+    assert launch_block_reason("cd src && git push other", tmp_path) is None
+
+    _git(bare, ["config", "--unset", "core.alternateRefsCommand"])
+    marker.unlink(missing_ok=True)
+    missed = _git(src, ["-c", f"core.alternateRefsCommand={script}", "push", str(bare), ref])
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(
+        f"cd src && git -c core.alternateRefsCommand=sudo push ../dest.git {ref}",
+        tmp_path,
+    ) is None
+    _alt(src, "sudo reboot")
+    assert launch_block_reason(f"cd src && git push ../dest.git {ref}", tmp_path) is None
+    _git(src, ["config", "--unset", "core.alternateRefsCommand"])
+
+    _alt(bare, str(script))
+    proved = _git(src, ["push", f"file://{bare}", "HEAD:refs/heads/via-file"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    nb = tmp_path / "nb"
+    nb.mkdir()
+    assert _git(nb, ["init"]).returncode == 0
+    assert _git(nb, ["config", "receive.denyCurrentBranch", "ignore"]).returncode == 0
+    _alt(nb, str(script))
+    proved = _git(src, ["push", str(nb), ref])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    _alt(nb, "sudo reboot")
+    assert launch_block_reason("git receive-pack .", nb) is not None
+    _git(nb, ["config", "--unset", "core.alternateRefsCommand"])
+    assert launch_block_reason("git receive-pack .", nb) is None
+
+    outside = tmp_path / "outside.git"
+    outside.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    assert _git(outside, ["init", "--bare"]).returncode == 0
+    _alt(outside, str(script))
+    proved = _git(src, ["push", str(outside), "HEAD:refs/heads/out"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    _alt(outside, "sudo reboot")
+    assert launch_block_reason(f"cd src && git push {outside} HEAD:refs/heads/out", ws) is None
+    assert launch_block_reason(
+        f"git -c core.alternateRefsCommand=sudo clone --reference {other} {src} copy",
+        tmp_path,
+    ) is None

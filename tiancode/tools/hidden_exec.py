@@ -735,6 +735,22 @@ def _env_override(name: str, assignments: Sequence[str], parent_env: Dict[str, s
     return chosen
 
 
+def _add_editor(
+    config: Dict[str, str],
+    assignments: Sequence[str],
+    parent_env: Dict[str, str],
+) -> str:
+    """Editor for `git add -e`. An empty `GIT_EDITOR` does not fall back.
+
+    Git tries that empty name and never reaches `core.editor`. Other editor
+    commands keep `_resolved_editor`, which still falls through.
+    """
+    git_editor = _env_override("GIT_EDITOR", assignments, parent_env)
+    if git_editor is not None:
+        return git_editor.strip()
+    return _resolved_editor(config, assignments, parent_env)
+
+
 def _resolved_editor(
     config: Dict[str, str],
     assignments: Sequence[str],
@@ -1968,6 +1984,10 @@ def _triggered_git_commands(
         editor = _resolved_editor(config, assignments, parent_env)
         if editor:
             found.append(editor)
+    if _add_uses_editor(words):
+        editor = _add_editor(config, assignments, parent_env)
+        if editor:
+            found.append(editor)
     if _tag_uses_editor(words) or _notes_uses_editor(words):
         editor = _resolved_editor(config, assignments, parent_env)
         if editor:
@@ -2104,6 +2124,39 @@ def _repeated_config(words: Sequence[str], key: str) -> List[str]:
             continue
         break
     return found
+
+
+_ADD_VALUE = frozenset({"--chmod", "--pathspec-from-file"})
+
+
+def _add_uses_editor(words: Sequence[str]) -> bool:
+    """`git add -e` / `--edit` opens the editor. The last of `--no-edit` wins.
+
+    The editor runs even when the patch is empty; git aborts afterwards.
+    No short option of `git add` takes a value, so `e` in a cluster is `--edit`.
+    """
+    if _git_subcommand(words) != "add":
+        return False
+    enabled = False
+    args = _git_args(words)
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            break
+        name, eq, _value = word.partition("=")
+        if name == "--edit":
+            enabled = True
+        elif name == "--no-edit":
+            enabled = False
+        elif word.startswith("-") and not word.startswith("--") and word != "-":
+            if "e" in word[1:]:
+                enabled = True
+        elif name in _ADD_VALUE and not eq:
+            index += 2
+            continue
+        index += 1
+    return enabled
 
 
 def _commit_uses_editor(words: Sequence[str]) -> bool:
