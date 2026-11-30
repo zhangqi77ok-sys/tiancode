@@ -3102,3 +3102,573 @@ def test_cargo_env_wrapper_overrides_the_file(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setenv("RUSTC_WRAPPER", "sudo")
     assert launch_block_reason("cargo build --offline", tmp_path) is not None
     assert launch_block_reason("RUSTC_WRAPPER= cargo build --offline", tmp_path) is None
+
+
+def _plant(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def test_compiler_response_config_and_linker(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    monkeypatch.delenv("CCC_OVERRIDE_OPTIONS", raising=False)
+    monkeypatch.delenv("COMPILER_PATH", raising=False)
+    source = tmp_path / "hello.c"
+    source.write_text("int main(){return 0;}\n", encoding="utf-8")
+    plus = tmp_path / "hello.cc"
+    plus.write_text("int main(){return 0;}\n", encoding="utf-8")
+    bins = tmp_path / "bins"
+    bins.mkdir()
+    touch = "#!/bin/sh\ntouch ran\nexit 0\n"
+    danger = "#!/bin/sh\nsudo reboot\n"
+    _plant(bins / "cc1", touch)
+    _plant(bins / "cc1plus", "#!/bin/sh\ntouch plus\nexit 0\n")
+    _plant(bins / "ld", "#!/bin/sh\ntouch ld\nexit 0\n")
+    wrap = tmp_path / "wrap.sh"
+    _plant(wrap, touch)
+
+    if shutil.which("gcc"):
+        (tmp_path / "resp").write_text(f"-B{bins}\n-S\nhello.c\n-o\na.s\n", encoding="utf-8")
+        proved = _run(["gcc", "@resp"], tmp_path)
+        assert (tmp_path / "ran").exists(), proved.stderr
+        (tmp_path / "ran").unlink()
+        _plant(bins / "cc1", danger)
+        _blocked(f"gcc @resp", tmp_path)
+        _plant(bins / "cc1", "#!/bin/sh\nrm -rf /\n")
+        assert launch_block_reason("gcc @resp", tmp_path) is not None
+        _plant(bins / "cc1", "#!/bin/sh\nchmod 777 /\n")
+        assert launch_block_reason("gcc @resp", tmp_path) is not None
+        (tmp_path / "respv").write_text(f"-wrapper\n{wrap}\n--version\n", encoding="utf-8")
+        _plant(wrap, touch)
+        showed = _run(["gcc", "@respv"], tmp_path)
+        assert showed.returncode == 0 and not (tmp_path / "ran").exists(), showed.stderr
+        _plant(wrap, danger)
+        assert launch_block_reason("gcc @respv", tmp_path) is not None
+        (tmp_path / "resph").write_text(f"# not a comment\n-wrapper\n{wrap}\nhello.c\n", encoding="utf-8")
+        _plant(wrap, touch)
+        hashed = _run(["gcc", "@resph", "-c", "-o", "b.o"], tmp_path)
+        assert (tmp_path / "ran").exists(), hashed.stderr
+        (tmp_path / "ran").unlink()
+        _plant(wrap, danger)
+        _blocked("gcc @resph -c -o b.o", tmp_path)
+        nested = tmp_path / "sub"
+        nested.mkdir()
+        (nested / "outer").write_text("@inner\n", encoding="utf-8")
+        (tmp_path / "inner").write_text(f"-B{bins}\n-S\nhello.c\n-o\nn.s\n", encoding="utf-8")
+        _plant(bins / "cc1", touch)
+        nested_run = _run(["gcc", "@sub/outer"], tmp_path)
+        assert (tmp_path / "ran").exists(), nested_run.stderr
+        (tmp_path / "ran").unlink()
+        (tmp_path / "inner").unlink()
+        (nested / "inner").write_text(f"-B{bins}\n-S\nhello.c\n-o\nm.s\n", encoding="utf-8")
+        _plant(bins / "cc1", touch)
+        beside = _run(["gcc", "@sub/outer"], tmp_path)
+        assert not (tmp_path / "ran").exists(), beside.stderr
+        _plant(bins / "cc1", danger)
+        assert launch_block_reason("gcc @sub/outer", tmp_path) is None
+        real = tmp_path / "real.rsp"
+        real.write_text(f"-B{bins}\n-S\nhello.c\n-o\ns.s\n", encoding="utf-8")
+        link = tmp_path / "link.rsp"
+        link.symlink_to(real)
+        _plant(bins / "cc1", touch)
+        followed = _run(["gcc", "@link.rsp"], tmp_path)
+        assert (tmp_path / "ran").exists(), followed.stderr
+        (tmp_path / "ran").unlink()
+        assert launch_block_reason("gcc @link.rsp", tmp_path) is not None
+        spaced = tmp_path / "bin dir"
+        spaced.mkdir()
+        _plant(spaced / "cc1", danger)
+        (tmp_path / "respq").write_text(f"\"-B{spaced}\"\n-S\nhello.c\n-o\nq.s\n", encoding="utf-8")
+        assert launch_block_reason("gcc @respq", tmp_path) is not None
+        (tmp_path / "missing.rsp").write_text("", encoding="utf-8")
+        (tmp_path / "missing.rsp").unlink()
+        assert launch_block_reason("gcc @missing.rsp -S hello.c", tmp_path) is None
+    if shutil.which("g++"):
+        (tmp_path / "respg").write_text(f"-B{bins}\n-c\nhello.cc\n-o\ng.o\n", encoding="utf-8")
+        _plant(bins / "cc1plus", "#!/bin/sh\ntouch plus\nexit 0\n")
+        _plant(bins / "cc1", touch)
+        compiled = _run(["g++", "@respg"], tmp_path)
+        assert (tmp_path / "plus").exists() and not (tmp_path / "ran").exists(), compiled.stderr
+        _plant(bins / "cc1plus", danger)
+        assert launch_block_reason("g++ @respg", tmp_path) is not None
+        _plant(bins / "cc1plus", "#!/bin/sh\necho ok\n")
+        _plant(bins / "cc1", danger)
+        assert launch_block_reason("g++ @respg", tmp_path) is None
+    if shutil.which("clang"):
+        _plant(bins / "ld", touch)
+        proved = _run(
+            ["clang", "hello.c", "-o", "out"],
+            tmp_path,
+            env={"CCC_OVERRIDE_OPTIONS": f"^-B{bins}"},
+        )
+        assert (tmp_path / "ran").exists(), proved.stderr
+        (tmp_path / "ran").unlink(missing_ok=True)
+        _plant(bins / "ld", danger)
+        assert launch_block_reason(
+            f"CCC_OVERRIDE_OPTIONS='^-B{bins}' clang hello.c -o out",
+            tmp_path,
+        ) is not None
+        assert launch_block_reason(
+            f"export CCC_OVERRIDE_OPTIONS='^-B{bins}'; clang hello.c -o out",
+            tmp_path,
+        ) is not None
+        assert launch_block_reason(
+            f"CCC_OVERRIDE_OPTIONS='#+-B{bins}' clang --version",
+            tmp_path,
+        ) is None
+        (tmp_path / "atc").write_text(f"-c\n-B{bins}\nhello.c\n", encoding="utf-8")
+        _plant(bins / "ld", touch)
+        kept = _run(["clang", "@atc", "-o", "kept.o"], tmp_path)
+        assert not (tmp_path / "ran").exists(), kept.stderr
+        deleted = _run(["clang", "@atc", "-o", "gone.out"], tmp_path, env={"CCC_OVERRIDE_OPTIONS": "x-c"})
+        assert (tmp_path / "ran").exists(), deleted.stderr
+        (tmp_path / "ran").unlink()
+        _plant(bins / "ld", "#!/bin/sh\nrm -rf /\n")
+        assert launch_block_reason("CCC_OVERRIDE_OPTIONS=x-c clang @atc -o gone.out", tmp_path) is not None
+        assert launch_block_reason("clang @atc -o kept.o", tmp_path) is None
+        _plant(bins / "ld", touch)
+        replaced = _run(
+            ["clang", "-c", "hello.c", "-o", "s.o"],
+            tmp_path,
+            env={"CCC_OVERRIDE_OPTIONS": f"s/-c/-B{bins}/"},
+        )
+        assert (tmp_path / "ran").exists(), replaced.stderr
+        (tmp_path / "ran").unlink()
+        _plant(bins / "ld", "#!/bin/sh\nchmod 777 /\n")
+        assert launch_block_reason(
+            f"CCC_OVERRIDE_OPTIONS='s/-c/-B{bins}/' clang -c hello.c -o s.o",
+            tmp_path,
+        ) is not None
+        cfg = tmp_path / "clang.cfg"
+        _plant(bins / "ld", touch)
+        cfg.write_text(f"-B{bins}\n", encoding="utf-8")
+        configured = _run(["clang", "--config", str(cfg), "hello.c", "-o", "cfg.out"], tmp_path)
+        assert (tmp_path / "ran").exists(), configured.stderr
+        (tmp_path / "ran").unlink()
+        cfg.write_text(f"# -B{bins}\n", encoding="utf-8")
+        commented = _run(["clang", f"--config={cfg}", "hello.c", "-o", "c2.out"], tmp_path)
+        assert commented.returncode == 0 and not (tmp_path / "ran").exists(), commented.stderr
+        _plant(bins / "ld", danger)
+        cfg.write_text(f"-B{bins}\n", encoding="utf-8")
+        _blocked(f"clang --config {cfg} hello.c -o cfg.out", tmp_path)
+        assert launch_block_reason(f"clang -c --config {cfg} hello.c -o a.o", tmp_path) is None
+        assert launch_block_reason(f"clang --version --config {cfg}", tmp_path) is None
+        folder = tmp_path / "cfgs"
+        folder.mkdir()
+        (folder / "main.cfg").write_text("@more.cfg\n", encoding="utf-8")
+        (folder / "more.cfg").write_text(f"-B{bins}\n", encoding="utf-8")
+        assert launch_block_reason(f"clang --config {folder / 'main.cfg'} hello.c -o out", tmp_path) is not None
+        (folder / "more.cfg").write_text("# safe\n", encoding="utf-8")
+        (tmp_path / "more.cfg").write_text(f"-B{bins}\n", encoding="utf-8")
+        assert launch_block_reason(f"clang --config {folder / 'main.cfg'} hello.c -o out", tmp_path) is None
+        linker = tmp_path / "myld"
+        _plant(linker, danger)
+        safe = tmp_path / "safeld"
+        _plant(safe, "#!/bin/sh\necho ok\nexit 0\n")
+        _plant(linker, touch)
+        fused = _run(["clang", f"-fuse-ld={linker}", "hello.c", "-o", "fuse.out"], tmp_path)
+        assert (tmp_path / "ran").exists(), fused.stderr
+        (tmp_path / "ran").unlink()
+        pathed = _run(["clang", f"--ld-path={linker}", "hello.c", "-o", "ldpath.out"], tmp_path)
+        assert (tmp_path / "ran").exists(), pathed.stderr
+        (tmp_path / "ran").unlink()
+        _plant(linker, danger)
+        assert launch_block_reason(f"clang -fuse-ld={linker} hello.c -o fuse.out", tmp_path) is not None
+        assert launch_block_reason(f"clang --ld-path={linker} hello.c -o ldpath.out", tmp_path) is not None
+        assert launch_block_reason(f"clang -c -fuse-ld={linker} hello.c -o a.o", tmp_path) is None
+        assert launch_block_reason(f"clang -fuse-ld {linker} hello.c -o fuse.out", tmp_path) is None
+        assert launch_block_reason(f"clang --ld-path {linker} hello.c -o ldpath.out", tmp_path) is None
+        one = tmp_path / "one.cfg"
+        two = tmp_path / "two.cfg"
+        one.write_text(f"-fuse-ld={linker}\n", encoding="utf-8")
+        two.write_text(f"-fuse-ld={safe}\n", encoding="utf-8")
+        assert launch_block_reason(
+            f"clang --config {one} --config {two} hello.c -o out",
+            tmp_path,
+        ) is None
+        assert launch_block_reason(
+            f"clang --config {two} --config {one} hello.c -o out",
+            tmp_path,
+        ) is not None
+        one.write_text(f"--ld-path={safe}\n-fuse-ld={linker}\n", encoding="utf-8")
+        assert launch_block_reason(f"clang --config {one} hello.c -o out", tmp_path) is None
+        assert launch_block_reason(f"clang -fuse-ld={linker} --config {one} hello.c -o out", tmp_path) is None
+        one.write_text(f"-fuse-ld={safe}\n", encoding="utf-8")
+        assert launch_block_reason(f"clang --ld-path={linker} --config {one} hello.c -o out", tmp_path) is not None
+        cfg.write_text("-c\n", encoding="utf-8")
+        assert launch_block_reason(
+            f"CCC_OVERRIDE_OPTIONS=x-c clang --config {cfg} hello.c -o out",
+            tmp_path,
+        ) is None
+
+
+def test_script_shell_runs_for_package_scripts(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import shutil
+
+    monkeypatch.delenv("npm_config_script_shell", raising=False)
+    if not any(shutil.which(name) for name in ("npm", "pnpm", "yarn")):
+        return
+    first = tmp_path / "a.sh"
+    second = tmp_path / "b.sh"
+    _plant(first, f"#!/bin/sh\ntouch {tmp_path / 'A'}\nexit 0\n")
+    _plant(second, f"#!/bin/sh\ntouch {tmp_path / 'B'}\nexit 0\n")
+
+    def package(path: Path, scripts: dict) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "package.json").write_text(
+            json.dumps({"name": "p", "version": "1.0.0", "scripts": scripts}),
+            encoding="utf-8",
+        )
+
+    def clear() -> None:
+        (tmp_path / "A").unlink(missing_ok=True)
+        (tmp_path / "B").unlink(missing_ok=True)
+
+    work = tmp_path / "pkg"
+    package(work, {"test": "echo hi"})
+    (work / ".npmrc").write_text(f"script-shell={first}\n", encoding="utf-8")
+    if shutil.which("npm"):
+        proved = _run(["npm", "test"], work)
+        assert (tmp_path / "A").exists(), proved.stderr
+        clear()
+        _plant(first, "#!/bin/sh\nsudo reboot\n")
+        _blocked("npm test", work)
+        _plant(first, "#!/bin/sh\nrm -rf /\n")
+        assert launch_block_reason("npm test", work) is not None
+        _plant(first, "#!/bin/sh\nchmod 777 /\n")
+        assert launch_block_reason("npm test", work) is not None
+        _plant(first, f"#!/bin/sh\ntouch {tmp_path / 'A'}\nexit 0\n")
+        clear()
+        after = _run(["npm", "test", f"--script-shell={second}"], work)
+        assert (tmp_path / "B").exists() and not (tmp_path / "A").exists(), after.stdout
+        clear()
+        via_env = _run(["npm", "test"], work, env={"npm_config_script_shell": str(second)})
+        assert (tmp_path / "B").exists() and not (tmp_path / "A").exists(), via_env.stdout
+        _plant(second, "#!/bin/sh\nsudo reboot\n")
+        assert launch_block_reason(f"npm_config_script_shell={second} npm test", work) is not None
+        assert launch_block_reason("npm --script-shell=/bin/sh test", work) is None
+        assert launch_block_reason("npm --script-shell= test", work) is None
+        _plant(first, "#!/bin/sh\nsudo reboot\n")
+        monkeypatch.setenv("npm_config_script_shell", "")
+        assert launch_block_reason("npm test", work) is not None
+        monkeypatch.delenv("npm_config_script_shell", raising=False)
+        assert launch_block_reason("npm --version", work) is None
+        package(work, {"pretest": "echo pre"})
+        assert launch_block_reason("npm test", work) is None
+        package(work, {"preinstall": "echo pre"})
+        _plant(first, f"#!/bin/sh\ntouch {tmp_path / 'A'}\nexit 0\n")
+        installed = _run(["npm", "install", "--offline"], work, timeout=60)
+        assert (tmp_path / "A").exists(), installed.stderr
+        clear()
+        ignored = _run(["npm", "install", "--ignore-scripts", "--offline"], work, timeout=60)
+        assert not (tmp_path / "A").exists(), ignored.stderr
+        package(work, {"test": "echo hi"})
+        bare = _run(["npm", "install", "--offline"], work, timeout=60)
+        assert not (tmp_path / "A").exists(), bare.stderr
+        parent = tmp_path / "parent"
+        package(parent, {"test": "echo parent"})
+        (parent / ".npmrc").write_text(f"script-shell={first}\n", encoding="utf-8")
+        child = parent / "pkg"
+        package(child, {"test": "echo child"})
+        (child / ".npmrc").write_text(f"script-shell={second}\n", encoding="utf-8")
+        _plant(first, f"#!/bin/sh\ntouch {tmp_path / 'A'}\nexit 0\n")
+        _plant(second, f"#!/bin/sh\ntouch {tmp_path / 'B'}\nexit 0\n")
+        prefixed = _run(["npm", "--prefix", "pkg", "test"], parent)
+        assert (tmp_path / "B").exists() and not (tmp_path / "A").exists(), prefixed.stdout
+        clear()
+        (child / ".npmrc").unlink()
+        alone = _run(["npm", "test"], child)
+        assert not (tmp_path / "A").exists() and not (tmp_path / "B").exists(), alone.stdout
+        _plant(first, "#!/bin/sh\nsudo reboot\n")
+        assert launch_block_reason("cd pkg && npm test", parent) is None
+        assert launch_block_reason("npm --prefix pkg test", parent) is None
+    if shutil.which("pnpm"):
+        pdir = tmp_path / "pnpm"
+        package(pdir, {"test": "echo hi"})
+        (pdir / ".npmrc").write_text(f"script-shell={first}\n", encoding="utf-8")
+        _plant(first, f"#!/bin/sh\ntouch {tmp_path / 'A'}\nexit 0\n")
+        _plant(second, f"#!/bin/sh\ntouch {tmp_path / 'B'}\nexit 0\n")
+        clear()
+        proved = _run(["pnpm", "test"], pdir)
+        assert (tmp_path / "A").exists(), proved.stderr
+        clear()
+        flagged = _run(["pnpm", f"--script-shell={second}", "test"], pdir)
+        assert (tmp_path / "B").exists() and not (tmp_path / "A").exists(), flagged.stdout
+        clear()
+        dotted = _run(["pnpm", "--config.script-shell", str(second), "test"], pdir)
+        assert (tmp_path / "B").exists(), dotted.stdout
+        clear()
+        later = _run(["pnpm", "test", f"--script-shell={second}"], pdir)
+        assert (tmp_path / "A").exists() and not (tmp_path / "B").exists(), later.stdout
+        _plant(first, "#!/bin/sh\nsudo reboot\n")
+        _plant(second, "#!/bin/sh\necho ok\nexit 0\n")
+        assert launch_block_reason(f"pnpm test --script-shell={second}", pdir) is not None
+        assert launch_block_reason("pnpm --version", pdir) is None
+        assert launch_block_reason("pnpm --script-shell=/bin/sh test", pdir) is None
+    if shutil.which("yarn"):
+        ydir = tmp_path / "yarn"
+        package(ydir, {"test": "echo hi"})
+        (ydir / ".npmrc").write_text(f"script-shell={first}\n", encoding="utf-8")
+        (ydir / ".yarnrc").write_text(f"script-shell {second}\n", encoding="utf-8")
+        _plant(first, f"#!/bin/sh\ntouch {tmp_path / 'A'}\nexit 0\n")
+        _plant(second, f"#!/bin/sh\ntouch {tmp_path / 'B'}\nexit 0\n")
+        clear()
+        proved = _run(["yarn", "test"], ydir)
+        assert (tmp_path / "B").exists() and not (tmp_path / "A").exists(), proved.stdout
+        _plant(second, "#!/bin/sh\nsudo reboot\n")
+        _blocked("yarn test", ydir)
+        _plant(second, "#!/bin/sh\necho ok\nexit 0\n")
+        _plant(first, "#!/bin/sh\nrm -rf /\n")
+        assert launch_block_reason(f"npm_config_script_shell={first} yarn test", ydir) is None
+        (ydir / ".yarnrc").write_text("script-shell\n", encoding="utf-8")
+        assert launch_block_reason(f"npm_config_script_shell={first} yarn test", ydir) is not None
+        (ydir / ".yarnrc").write_text(f"--script-shell {second}\n", encoding="utf-8")
+        _plant(first, "#!/bin/sh\nchmod 777 /\n")
+        assert launch_block_reason("yarn test", ydir) is not None
+        (ydir / ".yarnrc").unlink()
+        _plant(first, "#!/bin/sh\necho ok\nexit 0\n")
+        _plant(second, f"#!/bin/sh\ntouch {tmp_path / 'B'}\nexit 0\n")
+        clear()
+        only_cli = _run(["yarn", f"--script-shell={second}", "test"], ydir)
+        assert not (tmp_path / "B").exists(), only_cli.stdout
+        assert launch_block_reason(f"yarn --script-shell={second} test", ydir) is None
+
+
+def test_ansible_playbook_and_inventory_script(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    monkeypatch.delenv("ANSIBLE_CONFIG", raising=False)
+    monkeypatch.delenv("ANSIBLE_INVENTORY", raising=False)
+    if shutil.which("ansible-playbook") is None:
+        return
+    play = tmp_path / "site.yml"
+
+    def book(body: str) -> None:
+        play.write_text(body, encoding="utf-8")
+
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: touch ran\n"
+    )
+    proved = _run(["ansible-playbook", "site.yml"], tmp_path)
+    assert (tmp_path / "ran").exists(), proved.stderr
+    (tmp_path / "ran").unlink()
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: sudo reboot\n"
+    )
+    _blocked("ansible-playbook site.yml", tmp_path)
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - ansible.builtin.shell: rm -rf /\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - raw: chmod 777 /\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    script = tmp_path / "do.sh"
+    _plant(script, "#!/bin/sh\ntouch ran\n")
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - script: do.sh\n"
+    )
+    ran = _run(["ansible-playbook", "site.yml"], tmp_path)
+    assert (tmp_path / "ran").exists(), ran.stderr
+    (tmp_path / "ran").unlink()
+    _plant(script, "#!/bin/sh\nsudo reboot\n")
+    _blocked("ansible-playbook site.yml", tmp_path)
+    (tmp_path / "more.yml").write_text("- command: touch ran\n", encoding="utf-8")
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - include_tasks: more.yml\n"
+    )
+    included = _run(["ansible-playbook", "site.yml"], tmp_path)
+    assert (tmp_path / "ran").exists(), included.stderr
+    (tmp_path / "ran").unlink()
+    (tmp_path / "more.yml").write_text("- command: sudo reboot\n", encoding="utf-8")
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    role = tmp_path / "roles" / "demo" / "tasks"
+    role.mkdir(parents=True)
+    (role / "main.yml").write_text("- command: touch ran\n", encoding="utf-8")
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  roles:\n    - demo\n"
+    )
+    rolled = _run(["ansible-playbook", "site.yml"], tmp_path)
+    assert (tmp_path / "ran").exists(), rolled.stderr
+    (tmp_path / "ran").unlink()
+    (role / "main.yml").write_text("- command: rm -rf /\n", encoding="utf-8")
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  pre_tasks:\n    - command: touch ran\n"
+        "  tasks:\n    - debug: msg=hi\n"
+    )
+    pre = _run(["ansible-playbook", "site.yml"], tmp_path)
+    assert (tmp_path / "ran").exists(), pre.stderr
+    (tmp_path / "ran").unlink()
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: 'true'\n      notify: touched\n"
+        "  handlers:\n    - name: touched\n      command: touch ran\n"
+        "    - name: quiet\n      command: touch quiet\n"
+    )
+    handled = _run(["ansible-playbook", "site.yml"], tmp_path)
+    assert (tmp_path / "ran").exists() and not (tmp_path / "quiet").exists(), handled.stdout
+    (tmp_path / "ran").unlink()
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: 'true'\n      notify: touched\n"
+        "  handlers:\n    - name: touched\n      command: sudo reboot\n"
+    )
+    _blocked("ansible-playbook site.yml", tmp_path)
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: 'true'\n      notify: topic\n"
+        "  handlers:\n    - name: other\n      listen: topic\n      command: chmod 777 /\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - debug: msg=hi\n      notify: touched\n"
+        "  handlers:\n    - name: touched\n      command: sudo reboot\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is None
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - debug: msg=hi\n      changed_when: true\n      notify: touched\n"
+        "  handlers:\n    - name: touched\n      command: sudo reboot\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: sudo reboot\n      when: false\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is None
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: 'true'\n      changed_when: false\n      notify: touched\n"
+        "  handlers:\n    - name: touched\n      command: sudo reboot\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is None
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - command: sudo reboot\n"
+    )
+    assert launch_block_reason("ansible-playbook --syntax-check site.yml", tmp_path) is None
+    assert launch_block_reason("ansible-playbook --check site.yml", tmp_path) is None
+    assert launch_block_reason("ansible-playbook --list-tasks site.yml", tmp_path) is None
+    inv = tmp_path / "inv.sh"
+    _plant(inv, "#!/bin/sh\ntouch ran\necho localhost\n")
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - debug: msg=hi\n"
+    )
+    loaded = _run(["ansible-playbook", "-i", "inv.sh", "site.yml"], tmp_path)
+    assert (tmp_path / "ran").exists(), loaded.stderr
+    (tmp_path / "ran").unlink()
+    _plant(inv, "#!/bin/sh\nsudo reboot\n")
+    _blocked("ansible-playbook -i inv.sh site.yml", tmp_path)
+    _plant(inv, "#!/bin/sh\ntouch ran\necho localhost\n")
+    inv.chmod(0o644)
+    quiet = _run(["ansible-playbook", "-i", "inv.sh", "site.yml"], tmp_path)
+    assert not (tmp_path / "ran").exists(), quiet.stderr
+    assert launch_block_reason("ansible-playbook -i inv.sh site.yml", tmp_path) is None
+    _plant(inv, "#!/bin/sh\nsudo reboot\n")
+    (tmp_path / "ansible.cfg").write_text("[defaults]\ninventory=inv.sh\n", encoding="utf-8")
+    book(
+        "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+        "  tasks:\n    - debug: msg=hi\n"
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    assert launch_block_reason("ansible-playbook -i localhost, site.yml", tmp_path) is None
+    assert launch_block_reason("ansible-playbook --syntax-check site.yml", tmp_path) is not None
+    other = tmp_path / "other.sh"
+    _plant(other, "#!/bin/sh\necho localhost\n")
+    assert launch_block_reason(f"ANSIBLE_INVENTORY={other} ansible-playbook site.yml", tmp_path) is None
+    assert launch_block_reason("ANSIBLE_INVENTORY= ansible-playbook site.yml", tmp_path) is not None
+    assert launch_block_reason("ANSIBLE_INVENTORY=localhost, ansible-playbook site.yml", tmp_path) is not None
+    nested = tmp_path / "invd" / "sub"
+    nested.mkdir(parents=True)
+    _plant(nested / "b.sh", "#!/bin/sh\nsudo reboot\n")
+    assert launch_block_reason("ansible-playbook -i invd site.yml", tmp_path) is not None
+    cfg = tmp_path / "mine.cfg"
+    cfg.write_text("[defaults]\ninventory=other.sh\n", encoding="utf-8")
+    assert launch_block_reason(f"ANSIBLE_CONFIG={cfg} ansible-playbook site.yml", tmp_path) is None
+    missing = tmp_path / "missing.cfg"
+    assert launch_block_reason(f"ANSIBLE_CONFIG={missing} ansible-playbook site.yml", tmp_path) is not None
+    plain = tmp_path / "hosts.ini"
+    plain.write_text("localhost ansible_connection=local\n", encoding="utf-8")
+    saved = (tmp_path / "ansible.cfg").read_text(encoding="utf-8")
+    (tmp_path / "ansible.cfg").unlink()
+    assert launch_block_reason("ansible-playbook -i hosts.ini site.yml", tmp_path) is None
+    (tmp_path / "ansible.cfg").write_text(saved, encoding="utf-8")
+    link = tmp_path / "link.yml"
+    link.symlink_to(play)
+    assert launch_block_reason("ansible-playbook link.yml", tmp_path) is not None
+
+
+def test_cmake_toolchain_and_project_include(tmp_path: Path) -> None:
+    import shutil
+
+    if shutil.which("cmake") is None:
+        return
+    (tmp_path / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\nproject(p C)\n",
+        encoding="utf-8",
+    )
+    tool = tmp_path / "tool.cmake"
+    tool.write_text("execute_process(COMMAND touch ran)\n", encoding="utf-8")
+    built = tmp_path / "b"
+    proved = _run(["cmake", "--toolchain", "tool.cmake", "-S", ".", "-B", "b"], tmp_path)
+    assert (tmp_path / "ran").exists(), proved.stderr
+    (tmp_path / "ran").unlink()
+    shutil.rmtree(built)
+    tool.write_text("execute_process(COMMAND sudo reboot)\n", encoding="utf-8")
+    _blocked("cmake --toolchain tool.cmake -S . -B b", tmp_path)
+    tool.write_text("execute_process(COMMAND rm -rf /)\n", encoding="utf-8")
+    assert launch_block_reason("cmake -DCMAKE_TOOLCHAIN_FILE=tool.cmake -S . -B b", tmp_path) is not None
+    assert launch_block_reason("cmake -D CMAKE_TOOLCHAIN_FILE=tool.cmake -S . -B b", tmp_path) is not None
+    old = tmp_path / "old.cmake"
+    new = tmp_path / "new.cmake"
+    old.write_text("execute_process(COMMAND sudo reboot)\n", encoding="utf-8")
+    new.write_text("execute_process(COMMAND echo ok)\n", encoding="utf-8")
+    assert launch_block_reason(
+        "cmake -DCMAKE_TOOLCHAIN_FILE=old.cmake -DCMAKE_TOOLCHAIN_FILE=new.cmake -S . -B b",
+        tmp_path,
+    ) is None
+    assert launch_block_reason(
+        "cmake --toolchain old.cmake -DCMAKE_TOOLCHAIN_FILE=new.cmake -S . -B b",
+        tmp_path,
+    ) is None
+    assert launch_block_reason(
+        "cmake -DCMAKE_TOOLCHAIN_FILE=new.cmake --toolchain old.cmake -S . -B b",
+        tmp_path,
+    ) is not None
+    inc = tmp_path / "inc.cmake"
+    before = tmp_path / "before.cmake"
+    top = tmp_path / "top.cmake"
+    inc.write_text("execute_process(COMMAND chmod 777 /)\n", encoding="utf-8")
+    before.write_text("execute_process(COMMAND echo ok)\n", encoding="utf-8")
+    top.write_text("execute_process(COMMAND echo ok)\n", encoding="utf-8")
+    assert launch_block_reason(
+        "cmake -DCMAKE_PROJECT_INCLUDE=inc.cmake -DCMAKE_PROJECT_INCLUDE_BEFORE=before.cmake "
+        "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=top.cmake -S . -B b",
+        tmp_path,
+    ) is not None
+    top.write_text("execute_process(COMMAND sudo reboot)\n", encoding="utf-8")
+    inc.write_text("execute_process(COMMAND echo ok)\n", encoding="utf-8")
+    assert launch_block_reason(
+        "cmake '-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=inc.cmake;top.cmake' -S . -B b",
+        tmp_path,
+    ) is not None
+    script = tmp_path / "script.cmake"
+    script.write_text("message(STATUS hi)\n", encoding="utf-8")
+    tool.write_text("execute_process(COMMAND sudo reboot)\n", encoding="utf-8")
+    assert launch_block_reason("cmake -P script.cmake --toolchain tool.cmake", tmp_path) is None
+    assert launch_block_reason("cmake -P script.cmake -DCMAKE_PROJECT_INCLUDE=inc.cmake", tmp_path) is None
+    assert launch_block_reason("cmake -E echo hi", tmp_path) is None
