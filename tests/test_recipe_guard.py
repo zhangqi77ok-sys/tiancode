@@ -441,3 +441,91 @@ def test_env_chdir_make_uses_that_directory(tmp_path: Path) -> None:
     assert recipe_block_reason("env -C /tmp make", tmp_path) is not None
     assert not marker.exists()
 
+
+def test_make_shell_and_builtin_cc_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = tmp_path / "ran"
+    script = tmp_path / "sh.sh"
+    script.write_text("#!/bin/sh\ntouch ran\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    (tmp_path / "Makefile").write_text(
+        f"SHELL := {script}\nall:\n\techo hi\n",
+        encoding="utf-8",
+    )
+    proved = _run_make(tmp_path, "make -s all")
+    assert proved.returncode == 0 and marker.exists(), proved.stderr
+    marker.unlink()
+    (tmp_path / "Makefile").write_text("SHELL := sudo\nall:\n\techo hi\n", encoding="utf-8")
+    blocked = execute_shell_command("make all", work_dir=tmp_path, timeout=5)
+    assert blocked.exit_code == 126 and "SHELL" in blocked.stderr
+    assert not marker.exists()
+    assert recipe_block_reason("make 'SHELL=chmod 777 /' all", tmp_path) is not None
+    assert recipe_block_reason("make 'SHELL:=sudo' all", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        f"SHELL := {script}\nall:\n\techo hi\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n all", tmp_path) is None
+    assert recipe_block_reason("make -q all", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        f"SHELL := {script}\nX := $(shell echo hi)\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    proved = _run_make(tmp_path, "make -n all")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (tmp_path / "Makefile").write_text(
+        "SHELL := sudo\nX := $(shell echo hi)\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n all", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        f"X := $(shell echo hi)\nSHELL := {script}\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n all", tmp_path) is None
+    (tmp_path / "Makefile").write_text("SHELL := /bin/sh\nall:\n\techo hi\n", encoding="utf-8")
+    assert recipe_block_reason("make all", tmp_path) is None
+    assert recipe_block_reason("make SHELL=sudo all", tmp_path) is not None
+    (tmp_path / "Makefile").write_text("SHELL := sudo\nall:\n\techo hi\n", encoding="utf-8")
+    assert recipe_block_reason("make SHELL=/bin/sh all", tmp_path) is None
+    monkeypatch.setenv("SHELL", "sudo")
+    (tmp_path / "Makefile").write_text("all:\n\techo hi\n", encoding="utf-8")
+    assert recipe_block_reason("make all", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        f"all: SHELL := {script}\nall:\n\techo hi\n",
+        encoding="utf-8",
+    )
+    proved = _run_make(tmp_path, "make -s all")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert recipe_block_reason(f"make SHELL=/bin/sh all", tmp_path) is None
+    script.write_text("#!/bin/sh\nsudo reboot\n", encoding="utf-8")
+    (tmp_path / "Makefile").write_text(
+        f"SHELL := {script}\nall:\n\techo hi\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make all", tmp_path) is not None
+
+    cc = tmp_path / "cc.sh"
+    cc.write_text("#!/bin/sh\ntouch ran\nexit 0\n", encoding="utf-8")
+    cc.chmod(0o755)
+    (tmp_path / "hello.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    (tmp_path / "Makefile").write_text("all:\n\techo hi\n", encoding="utf-8")
+    missed = _run_make(tmp_path, f"make -s CC={cc} all")
+    assert missed.returncode == 0 and not marker.exists(), missed.stderr
+    assert recipe_block_reason(f"make CC={cc} all", tmp_path) is None
+    proved = _run_make(tmp_path, f"make -s CC={cc} hello")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert recipe_block_reason("make CC=sudo hello", tmp_path) is not None
+    assert recipe_block_reason("make 'CC=chmod 777 /' hello", tmp_path) is not None
+    assert recipe_block_reason("make CC=gcc hello", tmp_path) is None
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "hello.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    proved = _run_make(bare, f"make -s CC={cc} hello")
+    assert (bare / "ran").exists(), proved.stderr
+    cc.write_text("#!/bin/sh\nrm -rf /\n", encoding="utf-8")
+    assert recipe_block_reason(f"make CC={cc} hello", bare) is not None
+    assert recipe_block_reason("make hello", bare) is None
+

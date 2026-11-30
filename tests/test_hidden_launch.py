@@ -2941,3 +2941,164 @@ def test_alternate_refs_command_runs_for_fetch_and_push(tmp_path: Path) -> None:
         f"git -c core.alternateRefsCommand=sudo clone --reference {other} {src} copy",
         tmp_path,
     ) is None
+
+
+def test_compiler_prefix_runs_the_driver_program(tmp_path: Path) -> None:
+    import shutil
+
+    source = tmp_path / "hello.c"
+    source.write_text("int main(){return 0;}\n", encoding="utf-8")
+    plus = tmp_path / "hello.cc"
+    plus.write_text("int main(){return 0;}\n", encoding="utf-8")
+    bindir = tmp_path / "bins"
+    bindir.mkdir()
+
+    def plant(name: str, body: str) -> Path:
+        path = bindir / name
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    touch = "#!/bin/sh\ntouch ran\nexit 0\n"
+    if shutil.which("gcc"):
+        plant("cc1", touch)
+        proved = _run(["gcc", f"-B{bindir}", "-S", str(source), "-o", str(tmp_path / "a.s")], tmp_path)
+        assert (tmp_path / "ran").exists(), proved.stderr
+        (tmp_path / "ran").unlink()
+        plant("cc1", "#!/bin/sh\nsudo reboot\n")
+        _blocked(f"gcc -B{bindir} -S {source} -o {tmp_path / 'a.s'}", tmp_path)
+        plant("cc1", "#!/bin/sh\nchmod 777 /\n")
+        assert launch_block_reason(f"gcc -B{bindir} -c {source}", tmp_path) is not None
+        assert launch_block_reason(f"gcc --version -B{bindir} {source}", tmp_path) is None
+        assert launch_block_reason(f"gcc -dumpmachine -B{bindir}", tmp_path) is None
+        assert launch_block_reason(f"gcc -### -B{bindir} {source}", tmp_path) is None
+        assert launch_block_reason(f"gcc -B{bindir}", tmp_path) is None
+        plant("cc1", touch)
+        (bindir / "cc1").chmod(0o644)
+        assert launch_block_reason(f"gcc -B{bindir} -S {source}", tmp_path) is None
+        (bindir / "cc1").unlink()
+        other = tmp_path / "other"
+        other.mkdir()
+        (other / "cc1").write_text("#!/bin/sh\nrm -rf /\n", encoding="utf-8")
+        (other / "cc1").chmod(0o755)
+        assert launch_block_reason(
+            f"COMPILER_PATH={other} gcc -S {source} -o {tmp_path / 'b.s'}",
+            tmp_path,
+        ) is not None
+        plant("cc1", "#!/bin/sh\necho ok\nexit 0\n")
+        assert launch_block_reason(
+            f"gcc -B{bindir} -S {source}",
+            tmp_path,
+        ) is None
+        assert launch_block_reason(
+            f"COMPILER_PATH={other} gcc -B{bindir} -S {source}",
+            tmp_path,
+        ) is None
+    if shutil.which("g++"):
+        plant("cc1plus", "#!/bin/sh\nsudo reboot\n")
+        plant("cc1", "#!/bin/sh\necho ok\nexit 0\n")
+        assert launch_block_reason(f"g++ -B{bindir} -c {plus}", tmp_path) is not None
+        (bindir / "cc1plus").unlink()
+        assert launch_block_reason(f"g++ -B{bindir} -c {plus}", tmp_path) is None
+    if shutil.which("clang"):
+        plant("ld", touch)
+        proved = _run(
+            ["clang", f"-B{bindir}", str(source), "-o", str(tmp_path / "clang.out")],
+            tmp_path,
+        )
+        assert (tmp_path / "ran").exists(), proved.stderr
+        (tmp_path / "ran").unlink()
+        plant("ld", "#!/bin/sh\nsudo reboot\n")
+        _blocked(f"clang -B{bindir} {source} -o {tmp_path / 'clang.out'}", tmp_path)
+        assert launch_block_reason(f"clang -c -B{bindir} {source}", tmp_path) is None
+        assert launch_block_reason(f"clang --version -B{bindir}", tmp_path) is None
+        assert launch_block_reason(f"COMPILER_PATH={bindir} clang {source}", tmp_path) is not None
+        assert launch_block_reason(f"export COMPILER_PATH={bindir}; clang {source}", tmp_path) is not None
+
+
+def test_goenv_file_supplies_toolexec(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    if shutil.which("go") is None:
+        return
+    module = tmp_path / "mod"
+    module.mkdir()
+    (module / "go.mod").write_text("module example.com/p\n\ngo 1.22\n", encoding="utf-8")
+    (module / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    wrap = tmp_path / "wrap.sh"
+    wrap.write_text("#!/bin/sh\ntouch ran\nexit 0\n", encoding="utf-8")
+    wrap.chmod(0o755)
+    env_file = tmp_path / "go.env"
+    env_file.write_text(f"GOFLAGS=-toolexec={wrap}\n", encoding="utf-8")
+    quiet = {"GOSUMDB": "off", "GOPROXY": "off", "GO111MODULE": "on", "GOFLAGS": "", "GOENV": str(env_file)}
+    proved = _run(["go", "build", "-o", "out"], module, env=quiet, timeout=60)
+    assert (module / "ran").exists(), proved.stderr
+    (module / "ran").unlink()
+    env_file.write_text("GOFLAGS=-toolexec=sudo\n", encoding="utf-8")
+    _blocked(f"GOENV={env_file} go build -o out", module)
+    env_file.write_text('GOFLAGS="-toolexec=chmod 777 /"\n', encoding="utf-8")
+    assert launch_block_reason(f"GOENV={env_file} go build", module) is not None
+    assert launch_block_reason(f"GOENV=off go build", module) is None
+    assert launch_block_reason(f"GOFLAGS=-p=1 GOENV={env_file} go build", module) is None
+    assert launch_block_reason(f"GOENV={env_file} go build -toolexec=", module) is None
+    assert launch_block_reason(f"GOENV={env_file} go version", module) is None
+    assert launch_block_reason("export GOFLAGS='-toolexec=sudo'; go build", module) is not None
+    home = tmp_path / "home"
+    config = home / ".config" / "go"
+    config.mkdir(parents=True)
+    (config / "env").write_text("GOFLAGS=-toolexec=sudo\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("GOENV", raising=False)
+    monkeypatch.setenv("GOFLAGS", "")
+    assert launch_block_reason("go build", module) is not None
+    assert launch_block_reason("GOENV=off go build", module) is None
+    xdg = tmp_path / "xdg"
+    (xdg / "go").mkdir(parents=True)
+    (xdg / "go" / "env").write_text("GOPROXY=off\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    assert launch_block_reason("go build", module) is None
+    link = tmp_path / "link.env"
+    link.symlink_to(env_file)
+    assert launch_block_reason(f"GOENV={link} go build", module) is not None
+
+
+def test_cargo_env_wrapper_overrides_the_file(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    if shutil.which("cargo") is None:
+        return
+    (tmp_path / "src").mkdir()
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "p"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    wrap = tmp_path / "wrap.sh"
+    wrap.write_text("#!/bin/sh\ntouch ran\nexec \"$@\"\n", encoding="utf-8")
+    wrap.chmod(0o755)
+    proved = _run(
+        ["cargo", "build", "--offline"],
+        tmp_path,
+        env={"RUSTC_WRAPPER": str(wrap)},
+        timeout=60,
+    )
+    assert (tmp_path / "ran").exists(), proved.stderr
+    (tmp_path / "ran").unlink()
+    _blocked(f"RUSTC_WRAPPER='sudo reboot' cargo build --offline", tmp_path)
+    _blocked(f"CARGO_BUILD_RUSTC_WRAPPER='chmod 777 /' cargo build --offline", tmp_path)
+    cargo_dir = tmp_path / ".cargo"
+    cargo_dir.mkdir()
+    (cargo_dir / "config.toml").write_text(
+        '[build]\nrustc-wrapper = "sudo reboot"\n',
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cargo build --offline", tmp_path) is not None
+    assert launch_block_reason("RUSTC_WRAPPER= cargo build --offline", tmp_path) is None
+    assert launch_block_reason("CARGO_BUILD_RUSTC_WRAPPER= cargo build --offline", tmp_path) is None
+    assert launch_block_reason(f"RUSTC_WRAPPER={wrap} cargo build --offline", tmp_path) is None
+    assert launch_block_reason("cargo --version", tmp_path) is None
+    assert launch_block_reason("export RUSTC_WRAPPER='sudo reboot'; cargo build --offline", tmp_path) is not None
+    monkeypatch.setenv("RUSTC_WRAPPER", "sudo")
+    assert launch_block_reason("cargo build --offline", tmp_path) is not None
+    assert launch_block_reason("RUSTC_WRAPPER= cargo build --offline", tmp_path) is None
