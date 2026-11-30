@@ -529,3 +529,62 @@ def test_make_shell_and_builtin_cc_run(tmp_path: Path, monkeypatch: pytest.Monke
     assert recipe_block_reason(f"make CC={cc} hello", bare) is not None
     assert recipe_block_reason("make hello", bare) is None
 
+
+def test_make_other_builtin_tools_run(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    tool = tmp_path / "tool.sh"
+    tool.write_text("#!/bin/sh\ntouch ran\nexit 0\n", encoding="utf-8")
+    tool.chmod(0o755)
+    (tmp_path / "Makefile").write_text("all:\n\techo hi\n", encoding="utf-8")
+    cases = (
+        ("foo.y", "foo.c", "YACC", "sudo"),
+        ("foo.l", "foo.c", "LEX", "chmod 777 /"),
+        ("foo.s", "foo.o", "AS", "rm -rf /"),
+        ("foo.f", "foo.o", "FC", "sudo"),
+        ("foo.S", "foo.o", "CC", "sudo"),
+        ("foo.cc", "foo.o", "CXX", "chmod 777 /"),
+        ("foo.cpp", "foo.o", "CXX", "rm -rf /"),
+        ("foo.tex", "foo.dvi", "TEX", "sudo"),
+        ("foo.texi", "foo.info", "MAKEINFO", "chmod 777 /"),
+        ("foo.o", "foo", "CC", "rm -rf /"),
+    )
+    for source, target, variable, danger in cases:
+        for name in ("foo.y", "foo.l", "foo.s", "foo.S", "foo.f", "foo.cc", "foo.cpp", "foo.tex", "foo.texi", "foo.o", "foo.c"):
+            path = tmp_path / name
+            if path.exists():
+                path.unlink()
+        (tmp_path / source).write_text("x\n", encoding="utf-8")
+        marker.unlink(missing_ok=True)
+        proved = _run_make(tmp_path, f"make -s {variable}={tool} {target}")
+        assert marker.exists(), (source, target, variable, proved.returncode, proved.stderr)
+        marker.unlink()
+        dry = _run_make(tmp_path, f"make -n {variable}={tool} {target}")
+        assert not marker.exists(), (source, dry.stderr)
+        assert recipe_block_reason(f"make -n {variable}=sudo {target}", tmp_path) is None
+        assert recipe_block_reason(f"make {variable}='{danger}' {target}", tmp_path) is not None
+        assert recipe_block_reason(f"make {target}", tmp_path) is None
+    # `.s` runs `$(AS)`, not `$(CC)`. `.S` and a lone `.o` run `$(CC)`.
+    for name in ("foo.y", "foo.l", "foo.s", "foo.S", "foo.f", "foo.cc", "foo.cpp", "foo.tex", "foo.texi", "foo.o", "foo.c"):
+        path = tmp_path / name
+        if path.exists():
+            path.unlink()
+    (tmp_path / "foo.s").write_text("x\n", encoding="utf-8")
+    assert recipe_block_reason("make CC=sudo foo.o", tmp_path) is None
+    assert recipe_block_reason("make AS=sudo foo.o", tmp_path) is not None
+    (tmp_path / "foo.s").unlink()
+    (tmp_path / "foo.S").write_text("x\n", encoding="utf-8")
+    assert recipe_block_reason("make AS=sudo foo.o", tmp_path) is None
+    assert recipe_block_reason("make CC=sudo foo.o", tmp_path) is not None
+    (tmp_path / "foo.S").unlink()
+    (tmp_path / "foo.cc").write_text("x\n", encoding="utf-8")
+    assert recipe_block_reason("make CC=sudo foo.o", tmp_path) is None
+    assert recipe_block_reason("make CXX=sudo foo.o", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(f"YACC = {tool}\nall:\n\techo hi\n", encoding="utf-8")
+    (tmp_path / "foo.y").write_text("x\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -s foo.c")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text("YACC = sudo\nall:\n\techo hi\n", encoding="utf-8")
+    assert recipe_block_reason("make foo.c", tmp_path) is not None
+    assert recipe_block_reason("make YACC= foo.c", tmp_path) is None
+

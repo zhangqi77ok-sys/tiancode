@@ -15,7 +15,9 @@ playbook task (`command` / `shell` / `raw` / `script`, including
 `local_action` and `action`) or executable inventory script, a CMake
 `CMAKE_PROJECT_<NAME>_INCLUDE` file, and a Cargo linker from `RUSTFLAGS`,
 `build.rustflags`, or `target.'cfg(all())'`. Global git config, a non-shell
-alias, and Cargo's `rustc` / `rustdoc` programs are read the same way. A
+alias, and Cargo's `rustc` / `rustdoc` programs are read the same way.
+`TAR_OPTIONS`, a cgo `CC`/`CXX`, `CARGO_TARGET_<triple>_RUNNER`, and a
+CMake `--build` custom command are read the same way. A
 symlink is not followed.
 This is not a language parser, and it does not start the tool to ask it.
 """
@@ -78,6 +80,7 @@ _EXPORTED_ENV = frozenset({
     "RUSTC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "RUSTDOC", "CARGO_BUILD_RUSTDOC",
     "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+    "TAR_OPTIONS", "CC", "CXX", "CGO_ENABLED",
     "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_WORK_TREE",
 })
 _WRAPPER_VALUE = re.compile(
@@ -130,7 +133,10 @@ def launch_block_reason(command: str, work_dir: Path) -> Optional[str]:
         if program == "export":
             for word in plain[1:]:
                 name, sep, value = word.partition("=")
-                if sep and name in _EXPORTED_ENV:
+                if sep and (
+                    name in _EXPORTED_ENV
+                    or (name.startswith("CARGO_TARGET_") and name.endswith("_RUNNER"))
+                ):
                     exported[name] = value.strip("'\"")
             continue
         parent_here = dict(parent)
@@ -185,6 +191,29 @@ def _reason_for(
         return _script_shell_reason(program, words, assignments, cwd, root, parent)
     if program in {"ansible", "ansible-playbook", "ansible-inventory"}:
         return _ansible_reason(program, words, assignments, cwd, root, parent)
+    if program == "tar":
+        return _tar_options_reason(words, assignments, parent)
+    return None
+
+
+def _tar_options_reason(
+    words: Sequence[str], assignments: Sequence[str], parent: Dict[str, str]
+) -> Optional[str]:
+    """Refuse `TAR_OPTIONS` from the parent or an earlier `export`.
+
+    A prefix on the tar command is handled with the other concealed commands.
+    Tar splits the value on whitespace and runs `--to-command`, `-I`, and
+    `--checkpoint-action=exec` from it.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+    from tiancode.tools.hidden_exec import _env_override, _tar_commands
+
+    chosen = _env_override("TAR_OPTIONS", assignments, parent)
+    if not chosen or not chosen.strip():
+        return None
+    for extra in _tar_commands(words, [f"TAR_OPTIONS={chosen}"]):
+        if is_dangerous_command(extra):
+            return "tar 的 TAR_OPTIONS 会执行高危命令，已拒绝执行"
     return None
 
 
@@ -2054,8 +2083,8 @@ def _hook_reason(
 ) -> Optional[str]:
     from tiancode.tools.hidden_exec import source_hook_names
 
-    names = source_hook_names(words)
     config = _merged_git_config(words, file_config, assignments, parent)
+    names = source_hook_names(words, config)
     if not names:
         return None
     directory, error = _hooks_directory(
@@ -2174,6 +2203,55 @@ def _submodule_foreach_reason(words: Sequence[str], cwd: Path, root: Path) -> Op
     return None
 
 
+def _goenv_path(
+    assignments: Sequence[str], cwd: Path, parent: Dict[str, str]
+) -> Tuple[Optional[Path], Optional[str]]:
+    """The Go env file, or `(None, None)` when go will not read one.
+
+    `GOENV=off` skips the file. The default path is `$XDG_CONFIG_HOME/go/env`
+    or `$HOME/.config/go/env`, using the command's own `HOME`.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    location = _env_override("GOENV", assignments, parent)
+    if location == "off":
+        return None, None
+    if location:
+        return _resolve(cwd, location), None
+    xdg = _env_override("XDG_CONFIG_HOME", assignments, parent)
+    if xdg:
+        return _resolve(cwd, xdg) / "go" / "env", None
+    home = _env_override("HOME", assignments, parent)
+    if not home:
+        return None, None
+    home_path = Path(home)
+    if not home_path.is_absolute():
+        home_path = cwd / home_path
+    return home_path / ".config" / "go" / "env", None
+
+
+def _goenv_table(
+    assignments: Sequence[str], cwd: Path, parent: Dict[str, str]
+) -> Tuple[Dict[str, str], Optional[str]]:
+    """Keys in the Go env file. An unreadable file is refused."""
+    path, error = _goenv_path(assignments, cwd, parent)
+    if error or path is None:
+        return {}, error
+    text, read_error = _read_trusted(path)
+    if read_error == "link":
+        return {}, "Go 环境文件是符号链接，已拒绝执行"
+    if read_error:
+        return {}, "Go 环境文件无法作为普通文件读取，已拒绝执行"
+    found: Dict[str, str] = {}
+    if not text:
+        return found, None
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key:
+            found[key] = value
+    return found, None
+
+
 def _goenv_goflags(
     assignments: Sequence[str],
     cwd: Path,
@@ -2183,9 +2261,7 @@ def _goenv_goflags(
 
     A non-empty `GOFLAGS` in the command or the parent replaces the file.
     An empty one does not: go treats it as unset and still reads the file.
-    `GOENV=off` skips the file. The default path is `$XDG_CONFIG_HOME/go/env`
-    or `$HOME/.config/go/env`, using the command's own `HOME`. `go version`
-    never reaches this function.
+    `go version` never reaches this function.
     """
     from tiancode.tools.hidden_exec import _env_override
 
@@ -2194,35 +2270,10 @@ def _goenv_goflags(
     supplied = _env_override("GOFLAGS", assignments, parent)
     if supplied:
         return merged, kept, None
-    location = _env_override("GOENV", assignments, parent)
-    if location == "off":
-        return merged, kept, None
-    if location:
-        path = _resolve(cwd, location)
-    else:
-        xdg = _env_override("XDG_CONFIG_HOME", assignments, parent)
-        if xdg:
-            path = _resolve(cwd, xdg) / "go" / "env"
-        else:
-            home = _env_override("HOME", assignments, parent)
-            if not home:
-                return merged, kept, None
-            home_path = Path(home)
-            if not home_path.is_absolute():
-                home_path = cwd / home_path
-            path = home_path / ".config" / "go" / "env"
-    text, error = _read_trusted(path)
-    if error == "link":
-        return merged, kept, "Go 环境文件是符号链接，已拒绝执行"
+    table, error = _goenv_table(assignments, cwd, parent)
     if error:
-        return merged, kept, "Go 环境文件无法作为普通文件读取，已拒绝执行"
-    if not text:
-        return merged, kept, None
-    flags = ""
-    for line in text.splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key == "GOFLAGS":
-            flags = value
+        return merged, kept, error
+    flags = table.get("GOFLAGS", "")
     if not flags:
         return merged, kept, None
     # An empty assignment would hide the file from `commands_go_will_run`.
@@ -2259,6 +2310,12 @@ def _go_reason(
             return "go 会执行高危命令，已拒绝执行"
 
     sub, args, base = _go_invocation(words, cwd, root)
+    if sub in {"build", "install", "run", "test"}:
+        if base is None:
+            return "go 的目录越出工作区，已拒绝执行"
+        reason = _cgo_reason(args, assignments, base, root, parent)
+        if reason:
+            return reason
     if sub != "generate":
         return None
     if base is None:
@@ -2363,9 +2420,196 @@ def _go_files(args: Sequence[str], cwd: Path, root: Path) -> Tuple[List[Path], O
     return found, None
 
 
+_CXX_SUFFIXES = (".cpp", ".cc")
+
+
+def _cgo_reason(
+    args: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
+    """Refuse `CC` / `CXX` when this package uses cgo.
+
+    `import "C"` in a non-test file of a package named on the command runs
+    `CC`. A `.cpp` or `.cc` file next to it also runs `CXX`. `CGO_ENABLED=0`
+    does not. `go build -n` still probes the compiler, so `CC` is checked
+    there too. Imported packages are not walked, and a `_test.go` file is
+    not enough: cgo there does not run.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    table, error = _goenv_table(assignments, cwd, parent)
+    if error:
+        return error
+    enabled = _env_override("CGO_ENABLED", assignments, parent)
+    if enabled is None:
+        enabled = table.get("CGO_ENABLED")
+    # Go only treats `0` and `1` as the switch. `false` still compiles.
+    if enabled is not None and enabled.strip() == "0":
+        return None
+    directories, dir_error = _cgo_directories(args, cwd, root)
+    if dir_error:
+        return dir_error
+    needs_cc = False
+    needs_cxx = False
+    for directory in directories:
+        if not _directory_imports_c(directory, root):
+            continue
+        needs_cc = True
+        if _directory_has_cxx(directory):
+            needs_cxx = True
+    if not needs_cc:
+        return None
+    cc = _go_tool_value("CC", assignments, parent, table)
+    cxx = _go_tool_value("CXX", assignments, parent, table)
+    if cc:
+        reason = _program_text_reason(cc, cwd, root, "go 的 CC ")
+        if reason:
+            return reason
+    if needs_cxx and cxx:
+        return _program_text_reason(cxx, cwd, root, "go 的 CXX ")
+    return None
+
+
+def _go_tool_value(
+    name: str, assignments: Sequence[str], parent: Dict[str, str], table: Dict[str, str]
+) -> str:
+    from tiancode.tools.hidden_exec import _env_override
+
+    chosen = _env_override(name, assignments, parent)
+    if chosen is not None:
+        return chosen.strip()
+    return table.get(name, "").strip()
+
+
+def _cgo_directories(
+    args: Sequence[str], cwd: Path, root: Path
+) -> Tuple[List[Path], Optional[str]]:
+    from tiancode.tools.hidden_exec import _GO_VALUE_FLAGS, _go_flag_name
+
+    positionals: List[str] = []
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word in {"--", "-args"}:
+            break
+        if word.startswith("-") and word != "-":
+            name = _go_flag_name(word)
+            _ignored, eq, _value = word.partition("=")
+            if name in _GO_VALUE_FLAGS and not eq:
+                index += 2
+                continue
+            index += 1
+            continue
+        positionals.append(word)
+        index += 1
+    if not positionals:
+        positionals = ["."]
+    found: List[Path] = []
+    for raw in positionals:
+        if raw.endswith(".go"):
+            path = _resolve(cwd, raw)
+            if path.is_symlink() or not _within(root, path):
+                return [], "go 的源文件越出工作区或是符号链接，已拒绝执行"
+            if path.parent not in found:
+                found.append(path.parent)
+            continue
+        recursive = raw.endswith("...")
+        stem = raw[:-3].rstrip("/") if recursive else raw
+        base = cwd if stem in {"", "."} else _resolve(cwd, stem)
+        if base.is_symlink() or not _within(root, base):
+            return [], "go 的目录越出工作区或是符号链接，已拒绝执行"
+        if not recursive:
+            found.append(base)
+            continue
+        walked = _walk_go_packages(base, root)
+        if walked is None:
+            return [], "go 的包太多，无法确认 cgo，已拒绝执行"
+        found.extend(walked)
+    return found, None
+
+
+def _walk_go_packages(base: Path, root: Path) -> Optional[List[Path]]:
+    found: List[Path] = []
+    if not base.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in {".git", "vendor", "testdata"} and not name.startswith(".")
+        ]
+        current = Path(dirpath)
+        if current.is_symlink() or not _within(root, current):
+            dirnames[:] = []
+            continue
+        if any(name.endswith(".go") for name in filenames):
+            found.append(current)
+            if len(found) > 64:
+                return None
+    return found
+
+
+def _directory_imports_c(directory: Path, root: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    try:
+        names = list(directory.iterdir())
+    except OSError:
+        return False
+    for path in names:
+        if path.suffix != ".go" or path.name.endswith("_test.go"):
+            continue
+        if path.is_symlink() or not _within(root, path):
+            continue
+        text, error = _read_trusted(path)
+        if error or not text:
+            continue
+        if _go_imports_c(text):
+            return True
+    return False
+
+
+def _go_imports_c(text: str) -> bool:
+    """True when a non-ignored Go file imports the pseudo-package `C`."""
+    in_import = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("//go:build ignore") or stripped.startswith("// +build ignore"):
+            return False
+        code = stripped.split("//", 1)[0].strip()
+        if not code:
+            continue
+        if code.startswith("import ") and '"C"' in code and "(" not in code:
+            return True
+        if code.startswith("import ("):
+            in_import = True
+            continue
+        if in_import:
+            if code.startswith(")"):
+                in_import = False
+                continue
+            token = code.split()[0].rstrip(",")
+            if token in {'"C"', '."C"'}:
+                return True
+    return False
+
+
+def _directory_has_cxx(directory: Path) -> bool:
+    try:
+        names = list(directory.iterdir())
+    except OSError:
+        return False
+    return any(path.suffix in _CXX_SUFFIXES and path.is_file() for path in names)
+
+
 def _cmake_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
 
+    if any(word.split("=", 1)[0] == "--build" for word in words[1:]):
+        return _cmake_build_reason(words, cwd, root)
     paths, error = _cmake_files(words, cwd, root)
     if error:
         return error
@@ -2437,6 +2681,178 @@ def _cmake_files(
         path = _resolve(cwd, raw)
         paths.append(path / "CMakeLists.txt" if is_source else path)
     return paths, None
+
+
+_CMAKE_TARGET_KEYS = frozenset({
+    "COMMAND", "DEPENDS", "BYPRODUCTS", "WORKING_DIRECTORY", "COMMENT",
+    "JOB_POOL", "JOB_SERVER_AWARE", "VERBATIM", "USES_TERMINAL",
+    "COMMAND_EXPAND_LISTS", "SOURCES",
+})
+_CMAKE_DEFAULT_TARGETS = frozenset({"all", "ALL_BUILD"})
+
+
+def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+    """Refuse a custom command `cmake --build` was proved to run.
+
+    The source directory is `CMAKE_HOME_DIRECTORY` in the build cache.
+    An `ALL` custom target runs on the default build. A named `--target`
+    runs that target. `POST_BUILD` runs with the target it is attached to.
+    A target that is not `ALL` and not named does not run.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    directory, targets, error = _cmake_build_args(words)
+    if error:
+        return error
+    build_path = _resolve(cwd, directory)
+    if build_path.is_symlink() or not _within(root, build_path):
+        return "CMake 构建目录越出工作区或是符号链接，已拒绝执行"
+    cache, cache_error = _read_trusted(build_path / "CMakeCache.txt")
+    if cache_error == "link":
+        return "CMake 缓存是符号链接，已拒绝执行"
+    if cache_error:
+        return "CMake 缓存无法作为普通文件读取，已拒绝执行"
+    # No cache means this build has nothing to run yet.
+    if not cache:
+        return None
+    source = ""
+    for line in cache.splitlines():
+        if line.startswith("CMAKE_HOME_DIRECTORY:"):
+            source = line.split("=", 1)[1].strip()
+            break
+    if not source:
+        return "CMake 源目录无法从缓存确认，已拒绝执行"
+    source_path = Path(source)
+    if source_path.is_symlink() or not _within(root, source_path):
+        return "CMake 源目录越出工作区或是符号链接，已拒绝执行"
+    text, lists_error = _read_trusted(source_path / "CMakeLists.txt")
+    if lists_error == "link":
+        return "CMakeLists.txt 是符号链接，已拒绝执行"
+    if lists_error or text is None:
+        return "CMakeLists.txt 无法作为普通文件读取，已拒绝执行"
+    for argv in _cmake_build_commands(text, targets):
+        rendered = " ".join(argv)
+        if rendered and is_dangerous_command(rendered):
+            return "CMake 构建会执行高危命令，已拒绝执行"
+    return None
+
+
+def _cmake_build_args(words: Sequence[str]) -> Tuple[str, List[str], Optional[str]]:
+    directory = ""
+    targets: List[str] = []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name == "--build":
+            if eq:
+                directory = value
+                index += 1
+                continue
+            if index + 1 >= len(words) or words[index + 1].startswith("-"):
+                return "", [], "CMake 构建目录无法确认，已拒绝执行"
+            directory = words[index + 1]
+            index += 2
+            continue
+        if name in {"--target", "-t"}:
+            if eq:
+                targets.append(value)
+                index += 1
+                continue
+            if index + 1 >= len(words):
+                return "", [], "CMake 构建目标无法确认，已拒绝执行"
+            targets.append(words[index + 1])
+            index += 2
+            continue
+        if name in {"--parallel", "-j", "--config", "--preset"} and not eq:
+            index += 2
+            continue
+        index += 1
+    if not directory:
+        return "", [], "CMake 构建目录无法确认，已拒绝执行"
+    return directory, targets, None
+
+
+def _cmake_build_commands(text: str, targets: Sequence[str]) -> List[List[str]]:
+    cleaned = _strip_cmake_comments(text)
+    default = not targets or all(name in _CMAKE_DEFAULT_TARGETS for name in targets)
+    named = set() if default else set(targets)
+    custom = _cmake_custom_targets(cleaned)
+    excluded = _cmake_excluded(cleaned)
+    binaries = _cmake_default_binaries(cleaned)
+    built = {name for name, is_all, _commands in custom if is_all}
+    built.update(name for name in binaries if name not in excluded)
+    found: List[List[str]] = []
+    for name, is_all, commands in custom:
+        if name in named or (default and is_all):
+            found.extend(commands)
+    for name, commands in _cmake_attached_commands(cleaned):
+        if name in named or (default and name in built):
+            found.extend(commands)
+    return found
+
+
+def _cmake_custom_targets(cleaned: str) -> List[Tuple[str, bool, List[List[str]]]]:
+    found: List[Tuple[str, bool, List[List[str]]]] = []
+    for match in re.finditer(r"\badd_custom_target\s*\(", cleaned, re.IGNORECASE):
+        body = _balanced(cleaned, match.end())
+        if body is None:
+            continue
+        tokens = _cmake_tokens(body)
+        if not tokens:
+            continue
+        name = tokens[0]
+        rest = tokens[1:]
+        is_all = bool(rest) and rest[0].upper() == "ALL"
+        cursor = 1 if is_all else 0
+        commands: List[List[str]] = []
+        if cursor < len(rest) and rest[cursor].upper() not in _CMAKE_TARGET_KEYS:
+            argv: List[str] = []
+            while cursor < len(rest) and rest[cursor].upper() not in _CMAKE_TARGET_KEYS:
+                argv.append(_cmake_expand(rest[cursor]))
+                cursor += 1
+            if argv:
+                commands.append(argv)
+        commands.extend(_cmake_command_lists(body))
+        found.append((name, is_all, commands))
+    return found
+
+
+def _cmake_attached_commands(cleaned: str) -> List[Tuple[str, List[List[str]]]]:
+    found: List[Tuple[str, List[List[str]]]] = []
+    for match in re.finditer(r"\badd_custom_command\s*\(", cleaned, re.IGNORECASE):
+        body = _balanced(cleaned, match.end())
+        if body is None:
+            continue
+        tokens = _cmake_tokens(body)
+        if len(tokens) < 2 or tokens[0].upper() != "TARGET":
+            continue
+        found.append((tokens[1], _cmake_command_lists(body)))
+    return found
+
+
+def _cmake_excluded(cleaned: str) -> set:
+    excluded: set = set()
+    for match in re.finditer(r"\badd_(?:executable|library)\s*\(", cleaned, re.IGNORECASE):
+        body = _balanced(cleaned, match.end())
+        if body is None:
+            continue
+        tokens = _cmake_tokens(body)
+        if len(tokens) >= 2 and any(token.upper() == "EXCLUDE_FROM_ALL" for token in tokens[1:]):
+            excluded.add(tokens[0])
+    return excluded
+
+
+def _cmake_default_binaries(cleaned: str) -> List[str]:
+    found: List[str] = []
+    for match in re.finditer(r"\badd_(?:executable|library)\s*\(", cleaned, re.IGNORECASE):
+        body = _balanced(cleaned, match.end())
+        if body is None:
+            continue
+        tokens = _cmake_tokens(body)
+        if tokens:
+            found.append(tokens[0])
+    return found
 
 
 def _cmake_execute_commands(text: str) -> List[List[str]]:
@@ -2647,6 +3063,13 @@ def _cargo_reason(
             reason = _cargo_value_reason(value, cwd, root, "runner")
             if reason:
                 return reason
+        # A non-empty `CARGO_TARGET_<triple>_RUNNER` runs on `run` / `test` /
+        # `bench`. An empty value does not turn a config runner off. `build`
+        # does not run it. The triple is `--target` or `rustc -vV`'s host.
+        # The user's `RUSTC` is not executed to learn that.
+        reason = _cargo_runner_env_reason(words, assignments, cwd, root, parent)
+        if reason:
+            return reason
     if sub in _CARGO_LINK:
         for value in _cargo_linkers(
             assignments, parent, build_flags, cfg_flags, cfg_linker
@@ -2684,6 +3107,59 @@ def _cargo_reason(
             if reason:
                 return reason
     return None
+
+
+_HOST_TUPLE = ""
+_HOST_TUPLE_READY = False
+
+
+def _rustc_host_tuple() -> str:
+    """The host triple from `PATH`'s rustc. A missing rustc skips the check."""
+    global _HOST_TUPLE, _HOST_TUPLE_READY
+    if _HOST_TUPLE_READY:
+        return _HOST_TUPLE
+    _HOST_TUPLE_READY = True
+    import shutil
+    import subprocess
+
+    rustc = shutil.which("rustc")
+    if not rustc:
+        return ""
+    try:
+        proc = subprocess.run(
+            [rustc, "-vV"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    for line in (proc.stdout or "").splitlines():
+        if line.lower().startswith("host:"):
+            _HOST_TUPLE = line.split(":", 1)[1].strip()
+            return _HOST_TUPLE
+    return ""
+
+
+def _cargo_runner_env_reason(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
+    from tiancode.tools.hidden_exec import _env_override
+
+    values = _flag_values(words, "--target")
+    triple = values[-1].strip() if values else _rustc_host_tuple()
+    if not re.fullmatch(r"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+", triple or ""):
+        return None
+    key = "CARGO_TARGET_" + triple.upper().replace("-", "_") + "_RUNNER"
+    chosen = _env_override(key, assignments, parent)
+    if chosen is None or not chosen.strip():
+        return None
+    return _cargo_value_reason(chosen.strip(), cwd, root, "runner")
 
 
 def _cargo_chosen_program(

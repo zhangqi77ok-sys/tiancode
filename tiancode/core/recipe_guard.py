@@ -22,8 +22,11 @@ that would run, and immediately when the assignment or `$(eval)` runs while
 the file is read. Make runs those functions and recipe lines through `SHELL`.
 A command-line `SHELL` replaces the makefile, including for `$(shell)` while
 the file is read; `make -n` still does not start a recipe. The environment
-`SHELL` is ignored. When a target has no recipe and `target.c` or `target.o`'s
-`stem.c` is already in the directory, the built-in C rule runs `$(CC)`.
+`SHELL` is ignored. When a target has no recipe and a built-in source is
+already in the directory, that rule's tool is checked: `CC` for C, `.S`, and
+a link, `CXX` for `.cc` / `.cpp`, `YACC`, `LEX`, `AS`, `FC`, `TEX`, and
+`MAKEINFO` for the matching source. The first source GNU make 4.3 would pick
+wins. A tool that was not set is the system one and is left alone.
 """
 
 from __future__ import annotations
@@ -790,20 +793,47 @@ def _dangerous_recipe(text: str) -> bool:
     return any(is_dangerous_command(body) for body in _shell_bodies(command))
 
 
-def _builtin_c_variable(target: str, directory: Path) -> str:
-    """`CC` when GNU make's built-in C rule would build this target.
+# GNU make 4.3's built-in order for the rules that were proved to run.
+# An empty target suffix is the link rule (`%: %.o` before `%: %.c`).
+_BUILTIN_RULES = (
+    (".c", ".y", "YACC"),
+    (".c", ".l", "LEX"),
+    (".o", ".c", "CC"),
+    (".o", ".cc", "CXX"),
+    (".o", ".cpp", "CXX"),
+    (".o", ".f", "FC"),
+    (".o", ".s", "AS"),
+    (".o", ".S", "CC"),
+    (".dvi", ".tex", "TEX"),
+    (".info", ".texi", "MAKEINFO"),
+    ("", ".o", "CC"),
+    ("", ".c", "CC"),
+)
 
-    The source has to already be in the working directory. A target named
-    `hello.c` is that source, not a link step. No other built-in catalog is
-    modeled: `make CC=... hello` with `hello.c` present was proved, and an
-    `echo` recipe named `all` does not consult `CC`.
+
+def _builtin_c_variable(target: str, directory: Path) -> str:
+    """The tool GNU make's built-in rule would run for this target.
+
+    The source has to already be in the working directory. The first matching
+    rule in `_BUILTIN_RULES` wins, which is make 4.3's order. A target named
+    `hello.c` is not a link of `hello.c.c`. `make CC=... hello` with `hello.c`
+    present was proved, and so were `YACC`, `LEX`, `AS`, `FC`, `CXX`, `TEX`,
+    and `MAKEINFO`. An `echo` recipe named `all` does not consult them.
     """
-    if target.endswith(".c"):
+    if not target:
         return ""
-    if _prereq_present(directory, target + ".c"):
-        return "CC"
-    if target.endswith(".o") and _prereq_present(directory, target[:-2] + ".c"):
-        return "CC"
+    for target_suffix, source_suffix, variable in _BUILTIN_RULES:
+        if target_suffix:
+            if target == target_suffix or not target.endswith(target_suffix):
+                continue
+            stem = target[: -len(target_suffix)]
+            if not stem:
+                continue
+            source = stem + source_suffix
+        else:
+            source = target + source_suffix
+        if _prereq_present(directory, source):
+            return variable
     return ""
 
 
