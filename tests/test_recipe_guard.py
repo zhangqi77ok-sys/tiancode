@@ -371,6 +371,13 @@ def test_make_command_line_eval_and_immediate_assignment(tmp_path: Path) -> None
     proved = _run_make(tmp_path, "make 'X!=touch ran'")
     assert marker.exists(), proved.stderr
     marker.unlink()
+    # A recursive command-line assignment is exported when the recipe starts,
+    # even when the recipe never mentions the name. `-n` does not start it.
+    proved = _run_make(tmp_path, "make 'X=$(shell touch ran)'")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _run_make(tmp_path, "make -n 'X=$(shell touch ran)'")
+    assert not marker.exists(), missed.stderr
 
     blocked = execute_shell_command(
         "make --eval='$(shell chmod 777 /)'", work_dir=tmp_path, timeout=5,
@@ -381,7 +388,8 @@ def test_make_command_line_eval_and_immediate_assignment(tmp_path: Path) -> None
     assert recipe_block_reason("make 'X:=$(shell sudo reboot)'", tmp_path) is not None
     assert recipe_block_reason("make 'X::=$(shell sudo reboot)'", tmp_path) is not None
     assert recipe_block_reason("make 'X!=sudo reboot'", tmp_path) is not None
-    assert recipe_block_reason("make 'X=$(shell sudo reboot)'", tmp_path) is None
+    assert recipe_block_reason("make 'X=$(shell sudo reboot)'", tmp_path) is not None
+    assert recipe_block_reason("make -n 'X=$(shell sudo reboot)'", tmp_path) is None
     assert recipe_block_reason("make --eval='CFLAGS+=-Wall'", tmp_path) is None
 
 
@@ -1458,4 +1466,308 @@ def test_make_read_time_shell_and_second_expansion(tmp_path: Path) -> None:
     )
     assert recipe_block_reason("make all", tmp_path) is None
     (tmp_path / "foo.o").unlink(missing_ok=True)
+
+
+def test_make_conditionals_and_read_directives(tmp_path: Path) -> None:
+    """`ifeq` reads only the branch it tests. `vpath`, `load`, and `!=` run while reading.
+
+    A dead branch, including a nested condition, is not expanded. `else ifeq`
+    runs only when the earlier branch was false. `make -n`, `-q`, and `-t`
+    still expand a condition and a `!=` body.
+    """
+    marker = tmp_path / "ran"
+    other = tmp_path / "other"
+
+    def make(text: str, *args: str) -> subprocess.CompletedProcess[str]:
+        marker.unlink(missing_ok=True)
+        other.unlink(missing_ok=True)
+        (tmp_path / "Makefile").write_text(text, encoding="utf-8")
+        return _run_make(tmp_path, " ".join(("make", *args)))
+
+    proved = make("ifeq ($(shell touch ran),no)\nendif\nall:\n\t@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    proved = make("ifeq (1,1)\nX := $(shell touch ran)\nendif\nall:\n\t@true\n", "-q")
+    assert marker.exists(), proved.stderr
+    proved = make("ifneq (1,0)\nX := $(shell touch ran)\nendif\nall:\n\t@true\n", "-t")
+    assert marker.exists(), proved.stderr
+    proved = make("X =\nifdef X\nY := $(shell touch ran)\nendif\nall:\n\t@true\n")
+    assert not marker.exists(), proved.stderr
+    proved = make("X = $(Y)\nifdef X\nY := $(shell touch ran)\nendif\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("ifndef MISSING\nX := $(shell touch ran)\nendif\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    missed = make(
+        "ifeq (0,1)\nX := $(shell touch ran)\nelse ifeq (1,1)\nY := $(shell touch other)\nendif\n"
+        "all:\n\t@true\n"
+    )
+    assert not marker.exists() and other.exists(), missed.stderr
+    missed = make(
+        "ifeq (1,1)\nX := $(shell touch ran)\nelse ifeq ($(shell touch other),1)\nendif\n"
+        "all:\n\t@true\n"
+    )
+    assert marker.exists() and not other.exists(), missed.stderr
+    missed = make(
+        "ifeq (0,1)\nifeq ($(shell touch ran),1)\nendif\nendif\nall:\n\t@true\n"
+    )
+    assert not marker.exists(), missed.stderr
+    missed = make("ifeq (0,1)\ninclude inc.mk\nendif\nall:\n\t@true\n")
+    (tmp_path / "inc.mk").write_text("X := $(shell touch ran)\n", encoding="utf-8")
+    missed = _run_make(tmp_path, "make")
+    assert not marker.exists(), missed.stderr
+
+    proved = make("vpath $(shell touch ran) .\nall:\n\t@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    proved = make("load $(shell touch ran)\nall:\n\t@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    proved = make("-load $(shell touch ran)\nall:\n\t@true\n", "-q")
+    assert marker.exists(), proved.stderr
+    proved = make("undefine $(shell touch ran)\nall:\n\t@true\n", "-t")
+    assert marker.exists(), proved.stderr
+    missed = make("load = $(shell touch ran)\nall:\n\t@true\n", "-n")
+    assert not marker.exists(), missed.stderr
+    missed = make("vpath = $(shell touch ran)\nall:\n\t@true\n", "-n")
+    assert not marker.exists(), missed.stderr
+    missed = make("undefine = $(shell touch ran)\nall:\n\t@true\n", "-n")
+    assert not marker.exists(), missed.stderr
+    proved = make("override define X :=\n$(shell touch ran)\nendef\nall:\n\t@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    proved = make("export define X :=\n$(shell touch ran)\nendef\nall:\n\t@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    proved = make("define X !=\ntouch ran\nendef\nall:\n\t@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    proved = make("override define X !=\ntouch ran\nendef\nall:\n\t@true\n", "-q")
+    assert marker.exists(), proved.stderr
+    missed = make(
+        "ifeq (0,1)\ndefine X !=\ntouch ran\nendef\nendif\nall:\n\t@true\n", "-n",
+    )
+    assert not marker.exists(), missed.stderr
+    missed = make(
+        "export define X =\n$(shell touch ran)\nendef\nall:\n\t@true\n", "-n",
+    )
+    assert not marker.exists(), missed.stderr
+
+    (tmp_path / "Makefile").write_text(
+        "ifeq ($(shell sudo reboot),no)\nendif\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "ifeq (0,1)\nX := $(shell sudo reboot)\nendif\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "ifeq (0,1)\nelse ifeq ($(shell rm -rf /),1)\nendif\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -q", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "ifeq (1,1)\nelse ifeq ($(shell chmod 777 /),1)\nendif\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "ifeq (0,1)\nifeq ($(shell sudo reboot),1)\nendif\nendif\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "vpath $(shell sudo reboot) .\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "load $(shell rm -rf /)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -t", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "-load $(shell chmod 777 /)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "undefine $(shell sudo reboot)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -q", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "load = $(shell sudo reboot)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "vpath = $(shell rm -rf /)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "override define X :=\n$(shell sudo reboot)\nendef\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "export define X :=\n$(shell rm -rf /)\nendef\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "define X !=\nsudo reboot\nendef\nall:\n\t@true\n", encoding="utf-8",
+    )
+    reason = recipe_block_reason("make -n", tmp_path)
+    assert reason is not None and "读取" in reason
+    (tmp_path / "Makefile").write_text(
+        "ifeq (0,1)\ndefine X !=\nsudo reboot\nendef\nendif\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "export define X =\n$(shell sudo reboot)\nendef\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is None
+    result = execute_shell_command("make -n", work_dir=tmp_path, timeout=5)
+    assert result.exit_code != 126
+    (tmp_path / "Makefile").write_text(
+        "define X !=\nsudo reboot\nendef\nall:\n\t@true\n", encoding="utf-8",
+    )
+    result = execute_shell_command("make -n", work_dir=tmp_path, timeout=5)
+    assert result.exit_code == 126
+    assert "安全拦截" in result.stderr
+    assert not marker.exists()
+
+
+def test_make_exports_shell_when_a_recipe_starts(tmp_path: Path) -> None:
+    """An exported recursive `$(shell)` runs when a recipe starts, not under `-n`.
+
+    A bare `export`, `.EXPORT_ALL_VARIABLES`, and `make 'X=$(shell ...)'` do
+    the same. `unexport` and a current target do not. A `+` line still starts
+    under `make -n`. An up-to-date `+` line does not.
+    """
+    marker = tmp_path / "ran"
+
+    def make(text: str, *args: str) -> subprocess.CompletedProcess[str]:
+        marker.unlink(missing_ok=True)
+        (tmp_path / "Makefile").write_text(text, encoding="utf-8")
+        return _run_make(tmp_path, " ".join(("make", *args)))
+
+    proved = make("export X = $(shell touch ran)\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    missed = make("export X = $(shell touch ran)\nall:\n\t@true\n", "-n")
+    assert not marker.exists(), missed.stderr
+    missed = make("export X = $(shell touch ran)\nall:\n\t@true\n", "-q")
+    assert not marker.exists(), missed.stderr
+    missed = make("export X = $(shell touch ran)\nall:\n\t@true\n", "-t")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "all").write_text("current\n", encoding="utf-8")
+    missed = make("export X = $(shell touch ran)\nall:\n\t@true\n")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "all").unlink()
+    proved = make(".PHONY: all\nexport X = $(shell touch ran)\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    missed = make("export X = $(shell touch ran)\nunexport X\nall:\n\t@true\n")
+    assert not marker.exists(), missed.stderr
+    missed = make(
+        "export X = echo ok\nY = $(shell touch ran)\nall:\n\t@true\n"
+    )
+    assert not marker.exists(), missed.stderr
+    proved = make("X = $(shell touch ran)\nexport\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make(".EXPORT_ALL_VARIABLES:\nX = $(shell touch ran)\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make(
+        ".EXPORT_ALL_VARIABLES:\nprivate X = $(shell touch ran)\nall:\n\t@true\n"
+    )
+    assert marker.exists(), proved.stderr
+    proved = make("export X = $(Y)\nY = $(shell touch ran)\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    missed = make("export X = $(Y)\nY = $(shell touch ran)\nall:\n\t@true\n", "-n")
+    assert not marker.exists(), missed.stderr
+    proved = make("all: export X = $(shell touch ran)\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    missed = make("all: export X = $(shell touch ran)\nall:\n\t@true\n", "X=hello")
+    assert not marker.exists(), missed.stderr
+    proved = make("export X = $(shell touch ran)\nall:\n\t+@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "all").write_text("current\n", encoding="utf-8")
+    missed = make("export X = $(shell touch ran)\nall:\n\t+@true\n", "-n")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "all").unlink()
+    missed = make("export X = $(shell touch ran)\nall:\n")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "inc.mk").write_text(
+        "export X = $(shell touch ran)\n", encoding="utf-8",
+    )
+    proved = make("include inc.mk\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "foo.c").write_text("int foo;\n", encoding="utf-8")
+    proved = make("export X = $(shell touch ran)\n", "foo.o")
+    assert marker.exists(), proved.stderr
+    missed = make("export X = $(shell touch ran)\n", "-n", "foo.o")
+    assert not marker.exists(), missed.stderr
+    proved = make(".ONESHELL:\nexport X = $(shell touch ran)\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    missed = make("all:\n\t@true\n", "'X+=$(shell touch ran)'", "-n")
+    assert not marker.exists(), missed.stderr
+    proved = make("all:\n\t@true\n", "'X+=$(shell touch ran)'")
+    assert marker.exists(), proved.stderr
+
+    (tmp_path / "Makefile").write_text(
+        "export X = $(shell sudo reboot)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    reason = recipe_block_reason("make", tmp_path)
+    assert reason is not None and "导出" in reason
+    assert recipe_block_reason("make -n", tmp_path) is None
+    assert recipe_block_reason("make -q", tmp_path) is None
+    assert recipe_block_reason("make -t", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "export X = $(shell sudo reboot)\nunexport X\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "export X = echo ok\nY = $(shell rm -rf /)\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "X = $(shell chmod 777 /)\nexport\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        ".EXPORT_ALL_VARIABLES:\nprivate X = $(shell sudo reboot)\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "export X = $(Y)\nY = $(shell sudo reboot)\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+    assert recipe_block_reason("make -n", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "all: export X = $(shell sudo reboot)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make X=hello", tmp_path) is None
+    assert recipe_block_reason("make 'X=$(shell sudo reboot)'", tmp_path) is not None
+    (tmp_path / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+    assert recipe_block_reason("make -n 'X=$(shell sudo reboot)'", tmp_path) is None
+    assert recipe_block_reason("make 'X+=$(shell rm -rf /)'", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "export X = $(shell sudo reboot)\nall:\n\t+@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "all").write_text("current\n", encoding="utf-8")
+    assert recipe_block_reason("make -n", tmp_path) is None
+    (tmp_path / "all").unlink()
+    (tmp_path / "Makefile").write_text(
+        "export X = $(shell chmod 777 /)\nall:\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text("all:\n\t@true\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    result = execute_shell_command(
+        "make 'X=$(shell sudo reboot)'", work_dir=tmp_path, timeout=5,
+    )
+    assert result.exit_code == 126
+    assert not marker.exists()
+    (tmp_path / "Makefile").write_text(
+        "export X = $(shell sudo reboot)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    result = execute_shell_command("make", work_dir=tmp_path, timeout=5)
+    assert result.exit_code == 126
+    assert "安全拦截" in result.stderr
+    assert not marker.exists()
 

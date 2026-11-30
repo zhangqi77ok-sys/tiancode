@@ -8,7 +8,10 @@ toolchain or project include), a Cargo `rustc-wrapper` or `runner`
 `PERL5DB` string, a Python `sitecustomize` on `PYTHONPATH`, a
 `CTestTestfile.cmake` `add_test`, a `ctest -S` / `ctest --script`
 dashboard script's `execute_process` (including an `include()` of
-another file in the workspace), an ssh config `Match exec` or
+another file in the workspace), a `cmake -P` or configure `include()` /
+`add_subdirectory()` of `execute_process`, `cmake_language(CALL)` and a
+configure-time `cmake_language(DEFER CALL)`, a `CTestCustom.cmake`
+`CTEST_CUSTOM_PRE_TEST` / `CTEST_CUSTOM_POST_TEST`, an ssh config `Match exec` or
 `ProxyCommand`, a `gcc`/`g++`/`clang` program selected by `-B`,
 `COMPILER_PATH`, `@file`, `CCC_OVERRIDE_OPTIONS`, `clang --config`,
 `-fuse-ld=`, or `--ld-path=` (and `cc` / `c++` when that name is a symlink
@@ -2740,6 +2743,328 @@ def _directory_has_cxx(directory: Path) -> bool:
     return any(path.suffix in _CXX_SUFFIXES and path.is_file() for path in names)
 
 
+def _cmake_defers(words: Sequence[str]) -> bool:
+    """Configure runs `cmake_language(DEFER)`. `cmake -P` does not."""
+    return not any(word.split("=", 1)[0] == "-P" for word in words[1:])
+
+
+def _cmake_live_source(text: str) -> str:
+    """Makefile text with `if(FALSE)` / `if(0)` / `if(OFF)` branches removed.
+
+    Their `else()` stays. Any other condition stays, including `if(NOT FALSE)`.
+    """
+    cleaned = _strip_cmake_comments(text)
+    frames: List[Tuple[bool, str]] = []
+    out: List[str] = []
+    index = 0
+    limit = len(cleaned)
+
+    def dead() -> bool:
+        for then_dead, phase in frames:
+            if phase == "then" and then_dead:
+                return True
+            if phase == "else" and not then_dead:
+                return True
+        return False
+
+    def skip_space(cursor: int) -> int:
+        while cursor < limit and cleaned[cursor].isspace():
+            cursor += 1
+        return cursor
+
+    while index < limit:
+        start = skip_space(index)
+        if start >= limit:
+            if not dead():
+                out.append(cleaned[index:])
+            break
+        match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", cleaned[start:])
+        word = match.group(0).lower() if match else ""
+        if word not in {"if", "else", "endif"}:
+            if not dead():
+                out.append(cleaned[index])
+            index += 1
+            continue
+        after = start + len(word)
+        nxt = skip_space(after)
+        if nxt >= limit or cleaned[nxt] != "(":
+            if not dead():
+                out.append(cleaned[index])
+            index += 1
+            continue
+        body = _balanced(cleaned, nxt + 1)
+        if body is None:
+            if not dead():
+                out.append(cleaned[index:])
+            break
+        end = nxt + 1 + len(body) + 1
+        if not dead():
+            out.append(cleaned[index:start])
+        if word == "if":
+            cond = " ".join(body.strip().lower().split())
+            frames.append((cond in _CMAKE_DEAD, "then"))
+        elif word == "else" and frames:
+            then_dead, _phase = frames[-1]
+            frames[-1] = (then_dead, "else")
+        elif word == "endif" and frames:
+            frames.pop()
+        index = end
+    return "".join(out)
+
+
+_CMAKE_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_cmake_vars(text: str, values: Dict[str, str]) -> str:
+    """Replace `${NAME}` when this file set NAME to text with no further `$`."""
+
+    def repl(match: re.Match[str]) -> str:
+        value = values.get(match.group(1))
+        if value is None or "$" in value:
+            return match.group(0)
+        return value
+
+    current = text
+    for _ in range(4):
+        nxt = _CMAKE_VAR.sub(repl, current)
+        if nxt == current:
+            return current
+        current = nxt
+    return current
+
+
+def _commands_from_tokens(tokens: Sequence[str]) -> List[List[str]]:
+    lists: List[List[str]] = []
+    index = 0
+    while index < len(tokens):
+        if tokens[index].upper() != "COMMAND":
+            index += 1
+            continue
+        index += 1
+        argv: List[str] = []
+        while index < len(tokens) and tokens[index].upper() not in _CMAKE_END:
+            argv.append(tokens[index])
+            index += 1
+        if argv:
+            lists.append(argv)
+    return lists
+
+
+def _cmake_argv_reason(argv: Sequence[str], values: Dict[str, str]) -> Optional[str]:
+    from tiancode.tools.execution import is_dangerous_command
+
+    rendered = " ".join(_expand_cmake_vars(_cmake_expand(part), values) for part in argv)
+    if rendered.strip() and is_dangerous_command(rendered):
+        return "CMake execute_process 含高危命令，已拒绝执行"
+    return None
+
+
+def _cmake_language_action(body: str) -> Optional[tuple]:
+    """`('call', argvs)`, `('defer', id, argvs)`, or `('cancel', ids)`.
+
+    Only `execute_process` is a command. Other `cmake_language` forms are ignored.
+    """
+    tokens = _cmake_tokens(body)
+    if not tokens:
+        return None
+    if tokens[0].upper() == "CALL" and len(tokens) > 1 and tokens[1].lower() == "execute_process":
+        return ("call", _commands_from_tokens(tokens[2:]))
+    if tokens[0].upper() != "DEFER":
+        return None
+    index = 1
+    ident = ""
+    while index < len(tokens):
+        word = tokens[index].upper()
+        if word == "ID" and index + 1 < len(tokens):
+            ident = tokens[index + 1]
+            index += 2
+            continue
+        if word == "DIRECTORY" and index + 1 < len(tokens):
+            index += 2
+            continue
+        if word == "GET_CALL":
+            return None
+        if word == "CANCEL_CALL":
+            return ("cancel", tokens[index + 1 :])
+        if word == "CALL" and index + 1 < len(tokens) and tokens[index + 1].lower() == "execute_process":
+            return ("defer", ident, _commands_from_tokens(tokens[index + 2 :]))
+        index += 1
+    return None
+
+
+def _cmake_set_value(args: Sequence[str], values: Dict[str, str]) -> None:
+    if len(args) < 2:
+        return
+    payload = list(args[1:])
+    for marker in ("CACHE", "PARENT_SCOPE"):
+        if marker in {item.upper() for item in payload}:
+            payload = payload[: next(i for i, item in enumerate(payload) if item.upper() == marker)]
+            break
+    expanded = [_expand_cmake_vars(item, values) for item in payload]
+    if not expanded:
+        return
+    values[args[0]] = expanded[0] if len(expanded) == 1 else ";".join(expanded)
+
+
+def _cmake_include_path(raw: str, base: Path) -> Optional[Path]:
+    text = raw.strip()
+    if not text or "$" in text or text.startswith("'") or text.startswith("-"):
+        return None
+    return _resolve(base, text)
+
+
+def _cmake_file_commands(
+    path: Path,
+    root: Path,
+    values: Dict[str, str],
+    deferred: List[Tuple[str, List[List[str]]]],
+    cancelled: set,
+    *,
+    defer: bool,
+    seen: set,
+    depth: int,
+) -> Optional[str]:
+    """`execute_process` and `cmake_language(CALL)` in one file, plus its includes.
+
+    `add_subdirectory` is a new directory. An include shares this directory's
+    deferred calls, so a later `CANCEL_CALL` can drop one.
+    """
+    key = os.path.normpath(str(path))
+    if depth > 16 or key in seen:
+        return None
+    if path.is_symlink():
+        return "CMake 脚本是符号链接，已拒绝执行"
+    if not _within(root, path):
+        return None
+    text, error = _read_trusted(path)
+    if error == "link":
+        return "CMake 脚本是符号链接，已拒绝执行"
+    if error:
+        return "CMake 脚本无法作为普通文件读取，已拒绝执行"
+    if text is None:
+        return None
+    seen.add(key)
+    live = _cmake_live_source(text)
+    for kind, body in _cmake_calls(
+        live, ("set", "include", "add_subdirectory", "execute_process", "cmake_language")
+    ):
+        if kind == "set":
+            _cmake_set_value(_cmake_call_args(body), values)
+            continue
+        if kind == "execute_process":
+            for argv in _cmake_command_lists(body):
+                reason = _cmake_argv_reason(argv, values)
+                if reason:
+                    return reason
+            continue
+        if kind == "cmake_language":
+            action = _cmake_language_action(body)
+            if action is None:
+                continue
+            if action[0] == "call":
+                for argv in action[1]:
+                    reason = _cmake_argv_reason(argv, values)
+                    if reason:
+                        return reason
+            elif action[0] == "cancel":
+                cancelled.update(action[1])
+            elif action[0] == "defer" and defer:
+                deferred.append((action[1], action[2]))
+            continue
+        args = _cmake_call_args(body)
+        if not args:
+            continue
+        if kind == "include":
+            child = _cmake_include_path(_expand_cmake_vars(args[0], values), path.parent)
+            if child is None:
+                continue
+            reason = _cmake_file_commands(
+                child, root, values, deferred, cancelled, defer=defer, seen=seen, depth=depth + 1,
+            )
+            if reason:
+                return reason
+            continue
+        child = _cmake_include_path(args[0], path.parent)
+        if child is None:
+            continue
+        # The subdirectory finishes, including its deferred calls, before the
+        # parent reads the next line. Later `set()` calls do not leak in.
+        reason = _cmake_directory_reason(
+            child / "CMakeLists.txt",
+            root,
+            defer=defer,
+            values=dict(values),
+            seen=seen,
+            depth=depth + 1,
+        )
+        if reason:
+            return reason
+    return None
+
+
+def _cmake_directory_reason(
+    path: Path,
+    root: Path,
+    *,
+    defer: bool,
+    values: Optional[Dict[str, str]] = None,
+    seen: Optional[set] = None,
+    depth: int = 0,
+) -> Optional[str]:
+    """One directory: its includes, then the deferred calls that were not cancelled."""
+    deferred: List[Tuple[str, List[List[str]]]] = []
+    cancelled: set = set()
+    local = dict(values or {})
+    reason = _cmake_file_commands(
+        path,
+        root,
+        local,
+        deferred,
+        cancelled,
+        defer=defer and path.name == "CMakeLists.txt",
+        seen=seen if seen is not None else set(),
+        depth=depth,
+    )
+    if reason:
+        return reason
+    if not defer:
+        return None
+    for ident, argvs in deferred:
+        if ident and ident in cancelled:
+            continue
+        for argv in argvs:
+            reason = _cmake_argv_reason(argv, local)
+            if reason:
+                return reason
+    return None
+
+
+def _cmake_subdir_texts(
+    path: Path, root: Path, excluded: bool, seen: set
+) -> List[Tuple[str, bool]]:
+    """`(text, excluded from the default ALL)` for this list and live subdirectories.
+
+    `add_subdirectory(... EXCLUDE_FROM_ALL)` still configures. Its `ALL`
+    custom target does not run on a default build. A named `--target` does.
+    """
+    key = os.path.normpath(str(path))
+    if key in seen or len(seen) > 16 or path.is_symlink() or not _within(root, path):
+        return []
+    text, error = _read_trusted(path)
+    if error or text is None:
+        return []
+    seen.add(key)
+    found = [(text, excluded)]
+    for _kind, body in _cmake_calls(_cmake_live_source(text), ("add_subdirectory",)):
+        args = _cmake_call_args(body)
+        if not args or "$" in args[0]:
+            continue
+        child = _resolve(path.parent, args[0]) / "CMakeLists.txt"
+        child_excluded = excluded or any(arg.upper() == "EXCLUDE_FROM_ALL" for arg in args[1:])
+        found.extend(_cmake_subdir_texts(child, root, child_excluded, seen))
+    return found
+
+
 def _cmake_reason(
     words: Sequence[str],
     assignments: Sequence[str],
@@ -2747,8 +3072,6 @@ def _cmake_reason(
     root: Path,
     parent: Dict[str, str],
 ) -> Optional[str]:
-    from tiancode.tools.execution import is_dangerous_command
-
     if any(word.split("=", 1)[0] == "--build" for word in words[1:]):
         return _cmake_build_reason(words, cwd, root)
     if any(word.split("=", 1)[0] == "--install" for word in words[1:]):
@@ -2766,10 +3089,14 @@ def _cmake_reason(
             return "CMake 脚本无法作为普通文件读取，已拒绝执行"
         if text is None:
             continue
-        for argv in _cmake_execute_commands(text):
-            rendered = " ".join(_cmake_expand(part) for part in argv)
-            if is_dangerous_command(rendered):
-                return "CMake execute_process 含高危命令，已拒绝执行"
+        # `-P` does not run `cmake_language(DEFER)`. Configure does, in a
+        # `CMakeLists.txt`. `if(FALSE)` is not read. A subdirectory is its
+        # own directory, so its deferred calls finish before the parent.
+        reason = _cmake_directory_reason(
+            path, root, defer=_cmake_defers(words) and path.name == "CMakeLists.txt",
+        )
+        if reason:
+            return reason
     if not _cmake_is_configure(words):
         return None
     return _cmake_configure_compiler_reason(words, assignments, cwd, root, parent)
@@ -3099,10 +3426,16 @@ def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional
         return "CMakeLists.txt 是符号链接，已拒绝执行"
     if lists_error or text is None:
         return "CMakeLists.txt 无法作为普通文件读取，已拒绝执行"
-    for argv in _cmake_build_commands(text, targets):
-        rendered = " ".join(argv)
-        if rendered and is_dangerous_command(rendered):
-            return "CMake 构建会执行高危命令，已拒绝执行"
+    default_build = not targets or all(name in _CMAKE_DEFAULT_TARGETS for name in targets)
+    for extra, excluded in _cmake_subdir_texts(source_path / "CMakeLists.txt", root, False, set()):
+        # An EXCLUDE_FROM_ALL subdirectory stays out of the default build.
+        # `cmake --build --target name` still runs a target that lives there.
+        if excluded and default_build:
+            continue
+        for argv in _cmake_build_commands(extra, targets):
+            rendered = " ".join(argv)
+            if rendered and is_dangerous_command(rendered):
+                return "CMake 构建会执行高危命令，已拒绝执行"
     languages = (
         (
             "C",
@@ -6020,12 +6353,73 @@ def _ctest_dashboard_reason(
     return None
 
 
+def _ctest_test_dir(words: Sequence[str], cwd: Path) -> Path:
+    """Directory `ctest --test-dir` reads. The working directory is the default."""
+    chosen = ""
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name == "--test-dir":
+            if eq:
+                chosen = value
+            elif index + 1 < len(words):
+                chosen = words[index + 1]
+                index += 1
+        index += 1
+    return _resolve(cwd, chosen) if chosen else cwd
+
+
+def _ctest_custom_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+    """`CTEST_CUSTOM_PRE_TEST` and `CTEST_CUSTOM_POST_TEST` in `CTestCustom.cmake`.
+
+    ctest reads that file from `--test-dir` or the working directory once
+    `CTestTestfile.cmake` is there, before it lists tests. `-N` and
+    `--show-only` still run both lists. `--version` does not reach this.
+    A `${NAME}` set earlier in the same file is expanded. Each `set()`
+    argument is one command.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    directory = _ctest_test_dir(words, cwd)
+    # ctest does not read CTestCustom.cmake until it has a test file.
+    # An empty CTestTestfile.cmake is enough. `--version` never gets here.
+    listing = directory / "CTestTestfile.cmake"
+    if not listing.exists() and not listing.is_symlink():
+        return None
+    path = directory / "CTestCustom.cmake"
+    if not path.exists() and not path.is_symlink():
+        return None
+    if not _within(root, path):
+        return "CTest 脚本越出工作区，已拒绝执行"
+    text, error = _read_trusted(path)
+    if error == "link":
+        return "CTest 脚本是符号链接，已拒绝执行"
+    if error or text is None:
+        return "CTest 脚本无法作为普通文件读取，已拒绝执行"
+    values: Dict[str, str] = {}
+    commands: List[str] = []
+    for _kind, body in _cmake_calls(_strip_cmake_comments(text), ("set",)):
+        args = _cmake_call_args(body)
+        if len(args) < 2:
+            continue
+        _cmake_set_value(args, values)
+        if args[0] not in {"CTEST_CUSTOM_PRE_TEST", "CTEST_CUSTOM_POST_TEST"}:
+            continue
+        commands.extend(_expand_cmake_vars(item, values) for item in args[1:] if item.strip())
+    for command in commands:
+        if is_dangerous_command(command) or is_dangerous_command(command.split(";", 1)[0]):
+            return "CTest 的自定义命令会执行高危命令，已拒绝执行"
+    return None
+
+
 def _ctest_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
     """Commands in `CTestTestfile.cmake`, and `execute_process` in a dashboard script.
 
-    `-N` lists tests and does not run them. It still runs a `-S` script.
-    `--version` does not run a script. `--show-only` skips `add_test`, and it
-    does not skip a `-S` script on either side of the flag.
+    `-N` lists tests and does not run them. It still runs a `-S` script and
+    `CTestCustom.cmake`. `--version` does not run a script. `--show-only`
+    skips `add_test`, and it does not skip a `-S` script or the custom
+    pre/post commands.
     ctest on this machine runs the second `add_test` argument as the program,
     including a cmake bracket argument. `add_test(NAME t COMMAND touch)`
     therefore tries to execute `t`, not `touch`. `subdirs()` pulls in another
@@ -6038,6 +6432,9 @@ def _ctest_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
     if _ctest_flag(words, {"--help", "-help", "--version", "-version"}):
         return None
     reason = _ctest_dashboard_reason(words, cwd, root)
+    if reason:
+        return reason
+    reason = _ctest_custom_reason(words, cwd, root)
     if reason:
         return reason
     if _ctest_flag(words, {"-N", "--show-only"}):

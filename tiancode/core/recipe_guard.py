@@ -26,7 +26,16 @@ does that for an explicit rule this goal never builds. Make 4.4 only does it
 for a target it is about to update, including `make -n`. A pattern's
 second expansion runs when that pattern is selected, and also when make
 remakes the makefile itself (`Makefile.o` and the other built-in sources).
-`$$(shell)` on a pattern that matches neither does not run. A prerequisite
+`$$(shell)` on a pattern that matches neither does not run. `ifeq`,
+`ifneq`, `ifdef`, and `ifndef` expand the condition they actually test,
+including under `make -n`, and a dead branch is not read. `else ifeq` is
+tested only when no earlier branch matched. `vpath`, `load`, `-load`, and
+`undefine` expand while the file is read. `define`, `override define`, and
+`export define` with `!=` run the body as a shell script. An exported
+recursive variable, a bare `export`, `.EXPORT_ALL_VARIABLES`, and a
+command-line `X=$(shell ...)` run when a recipe actually starts, including
+a `+` line under `make -n`, and not when the target is current or the run
+is only `-n`, `-q`, or `-t`. A prerequisite
 that is not on disk is not chased,
 except one archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
 runs `AR` when that source is already present. A source that is already on
@@ -112,6 +121,9 @@ class _Rule:
     # pattern is actually matched. The first `$(shell)` already ran at read time.
     prereq_text: str = ""
     second: bool = False
+    # Names this target exports or stops exporting for its own recipe.
+    exported: set = field(default_factory=set)
+    unexported: set = field(default_factory=set)
 
 
 @dataclass
@@ -131,6 +143,11 @@ class _MakeFile:
     second_texts: List[str] = field(default_factory=list)
     # Basenames make tries to rebuild. A pattern can match `Makefile.o` and so on.
     make_names: List[str] = field(default_factory=list)
+    # `export`, a bare `export`, and `.EXPORT_ALL_VARIABLES`. Command-line
+    # variables are exported too, unless `unexport` names them.
+    exported: set = field(default_factory=set)
+    unexported: set = field(default_factory=set)
+    export_all: bool = False
 
 
 # Suffixes GNU make 4.3 actually searches while it remakes a makefile.
@@ -511,25 +528,172 @@ def _only_expansions(line: str) -> bool:
     return saw
 
 
+def _strip_var_prefixes(text: str) -> tuple:
+    """Drop `override`, `export`, and `private`. The bool is whether `export` was there."""
+    exported = False
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("override ", "export ", "private "):
+            if text.startswith(prefix):
+                exported = exported or prefix == "export "
+                text = text[len(prefix) :].lstrip()
+                changed = True
+    return text, exported
+
+
 def _assignment(line: str) -> Optional[tuple]:
-    stripped = line.strip()
-    for prefix in ("override ", "export "):
-        if stripped.startswith(prefix):
-            stripped = stripped[len(prefix) :].strip()
+    """`(name, operator, value, exported)` or None.
+
+    `export` / `override` / `private` may stack. `export X =` is exported.
+    `export X` with no operator is not an assignment.
+    """
+    stripped, exported = _strip_var_prefixes(line.strip())
     for op in _ASSIGN_OP:
         slot = stripped.find(op)
         if slot <= 0:
             continue
         name = stripped[:slot].strip()
         if _MAKE_NAME.fullmatch(name):
-            return name, op, stripped[slot + len(op) :].strip()
+            return name, op, stripped[slot + len(op) :].strip(), exported
     slot = stripped.find("=")
     if slot <= 0:
         return None
     name = stripped[:slot].strip()
     if _MAKE_NAME.fullmatch(name):
-        return name, "=", stripped[slot + 1 :].strip()
+        return name, "=", stripped[slot + 1 :].strip(), exported
     return None
+
+
+@dataclass
+class _Cond:
+    """One `ifeq` / `ifdef` frame.
+
+    `open` means a `$(shell)` in the condition hid its output, so both
+    branches are read. A known condition leaves the untaken branch unread.
+    """
+
+    live: bool
+    seen: bool
+    open: bool = False
+
+
+def _conds_live(frames: Sequence[_Cond]) -> bool:
+    return all(frame.live for frame in frames)
+
+
+def _cond_word(line: str) -> tuple:
+    """`(keyword, rest)`. `ifeq(` with no space is still the keyword.
+
+    `ifdef` and `ifndef` take a name, not parentheses. `else ifeq` is two
+    keywords, so the rest is parsed again.
+    """
+    for word in ("ifeq", "ifneq", "ifdef", "ifndef", "else", "endif"):
+        if line == word or line.startswith(word + " ") or line.startswith(word + "("):
+            return word, line[len(word) :].lstrip()
+    return "", ""
+
+
+def _quoted_arg(text: str, index: int, quote: str) -> Optional[tuple]:
+    buf: List[str] = []
+    cursor = index + 1
+    while cursor < len(text):
+        if text[cursor] == quote:
+            return "".join(buf), cursor + 1
+        buf.append(text[cursor])
+        cursor += 1
+    return None
+
+
+def _ifeq_pair(text: str) -> Optional[tuple]:
+    """The two texts of `ifeq (` / `ifeq "` / `ifeq '`.
+
+    Parentheses keep a space after `(` and before `)`. Spaces around the
+    comma are dropped. Quotes keep the bytes between them. None when this
+    is not one of those three forms.
+    """
+    index = 0
+    while index < len(text) and text[index].isspace():
+        index += 1
+    if index >= len(text):
+        return None
+    if text[index] in "'\"":
+        first = _quoted_arg(text, index, text[index])
+        if first is None:
+            return None
+        left, index = first
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if index >= len(text) or text[index] not in "'\"":
+            return None
+        second = _quoted_arg(text, index, text[index])
+        if second is None:
+            return None
+        return left, second[0]
+    if text[index] != "(":
+        return None
+    depth = 0
+    comma = -1
+    close = -1
+    for cursor in range(index, len(text)):
+        char = text[cursor]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                close = cursor
+                break
+        elif char == "," and depth == 1 and comma < 0:
+            comma = cursor
+    if comma < 0 or close < 0:
+        return None
+    return text[index + 1 : comma].rstrip(), text[comma + 1 : close].lstrip()
+
+
+def _expanded_text(text: str, parsed: _MakeFile, pending: List[str]) -> tuple:
+    """`(expanded, unknown)`. Unknown when a `$(shell)` ran and its output is not known."""
+    before = len(parsed.immediate_shells)
+    value = _expand_read(text, parsed, pending)
+    return value, len(parsed.immediate_shells) > before
+
+
+def _condition_holds(kind: str, args: str, parsed: _MakeFile, pending: List[str]) -> tuple:
+    """`(branch taken, output unknown)`. The condition is expanded either way."""
+    if kind in {"ifeq", "ifneq"}:
+        pair = _ifeq_pair(args)
+        if pair is None:
+            return True, True
+        left, left_unknown = _expanded_text(pair[0], parsed, pending)
+        right, right_unknown = _expanded_text(pair[1], parsed, pending)
+        if left_unknown or right_unknown:
+            return True, True
+        equal = left == right
+        return (equal if kind == "ifeq" else not equal), False
+    name, unknown = _expanded_text(args, parsed, pending)
+    if unknown:
+        return True, True
+    defined = bool(_var_env(parsed).get(name.strip(), ""))
+    return (defined if kind == "ifdef" else not defined), False
+
+
+def _push_condition(kind: str, args: str, frames: List[_Cond], parsed: _MakeFile, pending: List[str]) -> None:
+    if not _conds_live(frames):
+        # A dead branch is not parsed. Its condition does not run.
+        frames.append(_Cond(False, True, False))
+        return
+    taken, unknown = _condition_holds(kind, args, parsed, pending)
+    if unknown:
+        frames.append(_Cond(True, False, True))
+        return
+    frames.append(_Cond(taken, taken, False))
+
+
+def _note_shell_script(parsed: _MakeFile, variables: Dict[str, str], body: str) -> None:
+    """A `!=` body is a shell script. Each line is its own command."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if lines:
+        _note_immediate(parsed, variables, lines)
 
 
 def _split_rule(line: str) -> Optional[tuple]:
@@ -562,6 +726,18 @@ def _split_rule(line: str) -> Optional[tuple]:
     return None
 
 
+def _apply_immediate(parsed: _MakeFile, op: str, value: str, pending: List[str]) -> str:
+    """Expand `:=` / `!=` and record the shell make runs while reading it."""
+    if op == "!=":
+        expanded = _expand_make(value, parsed.variables, read=True, parsed=parsed, pending=pending)
+        _note_shell_script(parsed, parsed.variables, expanded)
+        _note_immediate(parsed, parsed.variables, _shell_bodies(value))
+        return expanded
+    if op in {":=", "::="}:
+        return _expand_make(value, parsed.variables, read=True, parsed=parsed, pending=pending)
+    return value
+
+
 def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
     pending: List[str] = list(lines)
     depth = 0
@@ -573,27 +749,64 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
         in_define = ""
         define_lines: List[str] = []
         define_op = "="
+        define_exported = False
+        frames: List[_Cond] = []
         for raw_line in current:
             if in_define:
                 if raw_line.strip() == "endef":
-                    parsed.variables[in_define] = "\n".join(define_lines)
+                    body = "\n".join(define_lines)
                     if define_op in {":=", "::=", "!="}:
-                        _note_immediate(
-                            parsed, parsed.variables, _shell_bodies(parsed.variables[in_define]),
-                        )
+                        body = _apply_immediate(parsed, define_op, body, pending)
+                    parsed.variables[in_define] = "" if define_op == "!=" else body
+                    if define_exported and in_define:
+                        parsed.exported.add(in_define)
+                        parsed.unexported.discard(in_define)
                     in_define = ""
                     define_lines = []
+                    define_exported = False
                 else:
                     define_lines.append(raw_line)
                 continue
             if raw_line.startswith("\t") and rule_targets:
+                if not _conds_live(frames):
+                    continue
                 recipe = raw_line[1:]
                 for target in rule_targets:
                     parsed.rules.setdefault(target, _Rule()).recipes.append(recipe)
                 continue
             line = _strip_make_comment(raw_line).strip()
-            if not line:
-                rule_targets = []
+            word, rest = _cond_word(line)
+            if word in {"ifeq", "ifneq", "ifdef", "ifndef"}:
+                _push_condition(word, rest, frames, parsed, pending)
+                continue
+            if word == "else" and frames:
+                frame = frames[-1]
+                if frame.open:
+                    frame.live = True
+                    else_word, else_rest = _cond_word(rest)
+                    if else_word in {"ifeq", "ifneq", "ifdef", "ifndef"}:
+                        _condition_holds(else_word, else_rest, parsed, pending)
+                elif frame.seen or not _conds_live(frames[:-1]):
+                    frame.live = False
+                else:
+                    else_word, else_rest = _cond_word(rest)
+                    if else_word in {"ifeq", "ifneq", "ifdef", "ifndef"}:
+                        taken, unknown = _condition_holds(else_word, else_rest, parsed, pending)
+                        frame.live = True if unknown else taken
+                        frame.seen = True
+                        frame.open = unknown
+                    else:
+                        frame.live = True
+                        frame.seen = True
+                continue
+            if word == "endif" and frames:
+                frames.pop()
+                continue
+            if not line or not _conds_live(frames):
+                if line and _conds_live(frames):
+                    rule_targets = []
+                elif not line and _conds_live(frames):
+                    rule_targets = []
                 continue
             # A bare `$(eval ...)` or `$(foreach ... $(eval ...))` runs while
             # make reads the file. The generated lines are parsed next.
@@ -601,8 +814,9 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 _expand_make(line, parsed.variables, read=True, parsed=parsed, pending=pending)
                 rule_targets = []
                 continue
-            if line.startswith("define ") and line.endswith("endef") is False:
-                header = line[len("define ") :].strip()
+            head, head_exported = _strip_var_prefixes(line)
+            if head.startswith("define ") or head == "define":
+                header = head[len("define ") :].strip() if head.startswith("define ") else ""
                 define_op = "="
                 name = header
                 for op in _ASSIGN_OP + ("=",):
@@ -611,6 +825,39 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                         define_op = op if op != "=" or header.find("=") >= 0 else "="
                         break
                 in_define = name.split()[0] if name else ""
+                define_exported = head_exported
+                rule_targets = []
+                continue
+            if line == "export":
+                parsed.export_all = True
+                rule_targets = []
+                continue
+            if line == "unexport" or line.startswith("unexport "):
+                for name in line[len("unexport") :].split():
+                    parsed.unexported.add(name)
+                    parsed.exported.discard(name)
+                rule_targets = []
+                continue
+            if line.startswith("export ") and _assignment(line) is None:
+                for name in line[len("export ") :].split():
+                    if _MAKE_NAME.fullmatch(name):
+                        parsed.exported.add(name)
+                        parsed.unexported.discard(name)
+                rule_targets = []
+                continue
+            expanded_directive = False
+            for prefix in ("vpath", "load", "-load", "undefine"):
+                if line != prefix and not line.startswith(prefix + " "):
+                    continue
+                # `load = $(shell ...)` is an assignment. Make does not run it
+                # while reading. `load $(shell ...)` is the directive.
+                rest = line[len(prefix) :].lstrip()
+                if rest.startswith(("=", ":=", "::=", "!=", "+=", "?=")):
+                    break
+                _expand_read(rest, parsed, pending)
+                expanded_directive = True
+                break
+            if expanded_directive:
                 rule_targets = []
                 continue
             included = False
@@ -633,16 +880,14 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 specific = _assignment(rest)
                 targets = target_text.split()
                 if specific is not None:
-                    name, op, value = specific
-                    if op == "!=":
-                        value = _expand_make(value, parsed.variables)
-                        _note_immediate(parsed, parsed.variables, [value, *_shell_bodies(value)])
-                    elif op in {":=", "::="}:
-                        value = _expand_make(
-                            value, parsed.variables, read=True, parsed=parsed, pending=pending,
-                        )
+                    name, op, value, exported = specific
+                    value = _apply_immediate(parsed, op, value, pending)
                     for target in targets:
-                        parsed.rules.setdefault(target, _Rule()).local[name] = value
+                        item = parsed.rules.setdefault(target, _Rule())
+                        item.local[name] = value
+                        if exported:
+                            item.exported.add(name)
+                            item.unexported.discard(name)
                     rule_targets = []
                     continue
                 inline = ""
@@ -663,6 +908,8 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                     # Empty prerequisites clear the list, including the defaults.
                     # A later `.SUFFIXES: .foo` adds to whatever remains.
                     parsed.suffix_ops.append(prereqs)
+                if ".EXPORT_ALL_VARIABLES" in targets:
+                    parsed.export_all = True
                 for target in targets:
                     item = parsed.rules.setdefault(target, _Rule())
                     item.prereqs = prereqs
@@ -682,20 +929,18 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 rule_targets = list(targets)
                 continue
             if assigned is not None:
-                name, op, value = assigned
-                if op == "!=":
-                    value = _expand_make(value, parsed.variables)
-                    _note_immediate(parsed, parsed.variables, [value, *_shell_bodies(value)])
-                elif op in {":=", "::="}:
-                    value = _expand_make(
-                        value, parsed.variables, read=True, parsed=parsed, pending=pending,
-                    )
-                elif op == "+=":
+                name, op, value, exported = assigned
+                if op == "+=":
                     value = (parsed.variables.get(name, "") + " " + value).strip()
                 elif op == "?=" and name in parsed.variables:
                     rule_targets = []
                     continue
+                else:
+                    value = _apply_immediate(parsed, op, value, pending)
                 parsed.variables[name] = value
+                if exported:
+                    parsed.exported.add(name)
+                    parsed.unexported.discard(name)
                 rule_targets = []
                 continue
             rule_targets = []
@@ -1794,6 +2039,105 @@ def _note_makefile_patterns(parsed: _MakeFile) -> None:
             _second_pattern(parsed, name + suffix)
 
 
+def _scope_env(parsed: _MakeFile, rule: Optional[_Rule], extra: Optional[_Rule]) -> Dict[str, str]:
+    """Variables a recipe exports. Command-line assignments win over the target."""
+    env = dict(parsed.variables)
+    if rule is not None:
+        env.update(rule.local)
+    if extra is not None:
+        env.update(extra.local)
+    env.update(parsed.command_line)
+    return env
+
+
+def _exported_names(
+    parsed: _MakeFile, rule: Optional[_Rule], extra: Optional[_Rule], env: Dict[str, str]
+) -> set:
+    names: set = set(parsed.command_line)
+    if parsed.export_all:
+        names.update(parsed.variables)
+        if rule is not None:
+            names.update(rule.local)
+        if extra is not None:
+            names.update(extra.local)
+    names.update(parsed.exported)
+    for item in (rule, extra):
+        if item is not None:
+            names.update(item.exported)
+    names -= parsed.unexported
+    for item in (rule, extra):
+        if item is not None:
+            names -= item.unexported
+    return {name for name in names if "$" in env.get(name, "")}
+
+
+def _running_scopes(
+    parsed: _MakeFile, targets: Sequence[str], directory: Path, *, execute: bool
+) -> List[tuple]:
+    """`(recipe rule, explicit rule)` for every recipe that actually starts.
+
+    `execute` is false for `-n` and `-q`. A `+` line and the built-in checkout
+    still start. An up-to-date file does not. `-t` does not reach this.
+    """
+    phonies = _phonies(parsed)
+    seen: set = set()
+    rebuilt: set = set()
+    found: List[tuple] = []
+
+    def visit(target: str) -> None:
+        if not target or "%" in target or "$" in target or target in seen or len(seen) > 64:
+            return
+        seen.add(target)
+        explicit = parsed.rules.get(target)
+        recipe_rule = explicit if _has_recipe(explicit) else _pattern_rule(parsed, target)
+        if recipe_rule is None:
+            recipe_rule = _suffix_rule(parsed, target, directory)
+        rule = explicit or recipe_rule
+        prereqs = [
+            item for item in (rule.prereqs if rule is not None else [])
+            if "%" not in item and "$" not in item
+        ]
+        for prereq in prereqs:
+            visit(prereq)
+        child = any(item in rebuilt for item in prereqs)
+        would = child or _would_run_recipe(target, prereqs, directory, phonies)
+        if recipe_rule is None:
+            checkout = bool(_checkout_programs(target, directory))
+            if would and (checkout or _builtin_expands(target, directory)):
+                rebuilt.add(target)
+                if execute or checkout:
+                    found.append((None, explicit))
+            return
+        if not would:
+            return
+        rebuilt.add(target)
+        forced = any(_line_is_forced(line) for line in recipe_rule.recipes)
+        if execute or forced:
+            extra = explicit if explicit is not None and explicit is not recipe_rule else None
+            found.append((recipe_rule, extra))
+
+    for target in targets:
+        visit(target)
+    return found
+
+
+def _exported_shell_reason(
+    parsed: _MakeFile, targets: Sequence[str], directory: Path, *, execute: bool
+) -> Optional[str]:
+    """`$(shell)` in a variable make puts in the environment of a recipe it starts."""
+    from tiancode.tools.execution import is_dangerous_command
+
+    for rule, extra in _running_scopes(parsed, targets, directory, execute=execute):
+        env = _scope_env(parsed, rule, extra)
+        before = len(parsed.immediate_shells)
+        for name in _exported_names(parsed, rule, extra, env):
+            _expand_make(env.get(name, ""), env, read=True, parsed=parsed, pending=None)
+        for _used, body in parsed.immediate_shells[before:]:
+            if is_dangerous_command(body):
+                return "Makefile 导出的变量会执行高危 $(shell)，已拒绝执行"
+    return None
+
+
 def _check_make_targets(
     parsed: _MakeFile,
     targets: Sequence[str],
@@ -1815,6 +2159,14 @@ def _check_make_targets(
             return "Makefile 在读取时会执行高危 $(shell)，已拒绝执行"
         shell = command_line["SHELL"] if "SHELL" in command_line else used
         reason = _make_program_reason(shell, directory, root, "SHELL")
+        if reason:
+            return reason
+    if not touch:
+        # A recipe that really starts expands exported variables. `-n` still
+        # starts a `+` line. `-t` touches the file and does not.
+        reason = _exported_shell_reason(
+            parsed, targets, directory, execute=run_recipes,
+        )
         if reason:
             return reason
     if not run_recipes:
@@ -1913,7 +2265,8 @@ def _parse_make_argv(words: Sequence[str], cwd: Path, root: Path) -> tuple:
             # and `=` were both proved for SHELL.
             command_line[name] = value
             # `:=` and `!=` run while make reads the command line, before any
-            # target. A recursive `=` waits until a recipe expands it.
+            # target. A recursive `=` is exported when a recipe starts, which
+            # expands `$(shell)` even if the recipe never mentions the name.
             if op in {":=", "::=", "!="}:
                 evals.append(f"{name}{op}{value}")
             else:
