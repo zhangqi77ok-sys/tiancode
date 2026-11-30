@@ -1527,6 +1527,102 @@ def _browser_command(words: Sequence[str], config: Dict[str, str]) -> str:
     return config.get(f"browser.{chosen.lower()}.cmd", "").strip()
 
 
+# These viewers run `man.<tool>.path`. Any other name runs `man.<tool>.cmd`.
+_MAN_PATH_VIEWERS = frozenset({"man", "woman", "konqueror"})
+
+
+def _help_opens_man(words: Sequence[str], config: Dict[str, str]) -> bool:
+    """True when `git help <topic>` will open the man viewer.
+
+    No topic, `-a`, `-g`, and `-h` do not. `-w` and `-i` select web and info.
+    The last of those flags wins over `help.format`. A missing topic still
+    does not open a viewer.
+    """
+    if _git_subcommand(words) != "help":
+        return False
+    fmt = (config.get("help.format") or "man").strip().lower()
+    if fmt not in {"man", "info", "web"}:
+        fmt = "man"
+    topic = False
+    args = _git_args(words)
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            topic = topic or any(args[index + 1 :])
+            break
+        name, _eq, _value = word.partition("=")
+        if name in {"-a", "--all", "-g", "--guides", "-h", "--help"}:
+            return False
+        if name in {"-m", "--man"}:
+            fmt = "man"
+        elif name in {"-i", "--info"}:
+            fmt = "info"
+        elif name in {"-w", "--web"}:
+            fmt = "web"
+        elif not word.startswith("-"):
+            topic = True
+        index += 1
+    return topic and fmt == "man"
+
+
+def _help_viewer_tool(config: Dict[str, str]) -> str:
+    viewer = (config.get("man.viewer") or "man").strip()
+    return viewer.split()[-1].lower() if viewer else "man"
+
+
+def _help_man_command(words: Sequence[str], config: Dict[str, str]) -> str:
+    """`man.<tool>.cmd` when a custom viewer is selected.
+
+    `man`, `woman`, and `konqueror` do not run `.cmd`, including the default
+    viewer when `man.viewer` is unset. A custom `.cmd` without `man.viewer`
+    does not run either.
+    """
+    if not _help_opens_man(words, config):
+        return ""
+    tool = _help_viewer_tool(config)
+    if tool in _MAN_PATH_VIEWERS:
+        return ""
+    return config.get(f"man.{tool}.cmd", "").strip()
+
+
+def _help_man_path(words: Sequence[str], config: Dict[str, str]) -> str:
+    """`man.<tool>.path` for `man`, `woman`, or `konqueror`.
+
+    The default viewer is `man`, so `man.man.path` runs when `man.viewer` is
+    unset. A custom viewer's `.path` does not run.
+    """
+    if not _help_opens_man(words, config):
+        return ""
+    tool = _help_viewer_tool(config)
+    if tool not in _MAN_PATH_VIEWERS:
+        return ""
+    return config.get(f"man.{tool}.path", "").strip()
+
+
+def _bugreport_editor(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    parent_env: Dict[str, str],
+) -> str:
+    """The editor `git bugreport` starts. Not `core.editor` and not `VISUAL`.
+
+    `GIT_EDITOR` wins, and an empty value does not fall through to `EDITOR`.
+    `bugreport -h` exits before either one.
+    """
+    if _git_subcommand(words) != "bugreport":
+        return ""
+    if _flag_present(_git_args(words), frozenset({"-h", "--help"})):
+        return ""
+    git_editor = _env_override("GIT_EDITOR", assignments, parent_env)
+    if git_editor is not None:
+        return git_editor.strip()
+    editor = _env_override("EDITOR", assignments, parent_env)
+    if editor is not None and editor.strip():
+        return editor.strip()
+    return ""
+
+
 def _worktree_add_checks_out(args: Sequence[str]) -> bool:
     """`git worktree add` checks out unless `--no-checkout` is the last word."""
     action = ""
@@ -3103,6 +3199,12 @@ def _triggered_git_commands(
     if ext:
         found.append(ext)
     found.extend(_submodule_update_commands(words, config))
+    help_cmd = _help_man_command(words, config)
+    if help_cmd:
+        found.append(help_cmd)
+    editor = _bugreport_editor(words, assignments, parent_env)
+    if editor:
+        found.append(editor)
     return found
 
 

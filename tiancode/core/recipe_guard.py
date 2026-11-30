@@ -36,8 +36,13 @@ recursive variable, a bare `export`, `.EXPORT_ALL_VARIABLES`, and a
 command-line `X=$(shell ...)` run when a recipe actually starts, including
 a `+` line under `make -n`, and not when the target is current or the run
 is only `-n`, `-q`, or `-t`. GNU make 4.3 also exports a `private` variable, including one that
-says `export private`. Make 4.4 never exports a `private` variable. A prerequisite
-that is not on disk is not chased,
+says `export private`. Make 4.4 never exports a `private` variable. `.RECIPEPREFIX`
+changes which following lines are recipes; only its first character counts, a
+command-line value beats the file, and `override` beats the command line. A
+recursive `=` does not expand. `.SHELLFLAGS` is the argv in front of a recipe.
+A non-option word after `-c` is the shell script and the recipe text is only
+`$0`. Empty flags pass the recipe as a filename. `make -n` prints that script
+and does not run it. A prerequisite that is not on disk is not chased,
 except one archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
 runs `AR` when that source is already present. A source that is already on
 disk is still rebuilt when it is strictly older than the built-in file that
@@ -96,7 +101,8 @@ _JUST_NAMES = ("justfile", "Justfile", ".justfile")
 _MAKE_BINS = frozenset({"make", "gmake", "bmake"})
 _ASSIGN_OP = ("::=", ":=", "?=", "+=", "!=")
 # GNU make accepts dots and commas in variable names (`COMPILE.c`, `CHECKOUT,v`).
-_MAKE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.,]*$")
+# A leading dot is `.RECIPEPREFIX` and `.SHELLFLAGS`. `.PHONY:` has no `=`.
+_MAKE_NAME = re.compile(r"^\.?[A-Za-z_][A-Za-z0-9_.,]*$")
 _MAKE_REF = re.compile(r"\$\(([A-Za-z_][A-Za-z0-9_.,]*)\)|\$\{([A-Za-z_][A-Za-z0-9_.,]*)\}")
 _SHELL_SPLIT_OPS = re.compile(r"&&|\|\||[;|\n]")
 _MAKE_RECURSE = re.compile(
@@ -127,6 +133,8 @@ class _Rule:
     unexported: set = field(default_factory=set)
     # `private` names. Make 4.4 leaves these out of `.EXPORT_ALL_VARIABLES`.
     private: set = field(default_factory=set)
+    # Target-specific `override` names. Those beat a command-line value.
+    local_override: set = field(default_factory=set)
 
 
 @dataclass
@@ -152,6 +160,14 @@ class _MakeFile:
     unexported: set = field(default_factory=set)
     private: set = field(default_factory=set)
     export_all: bool = False
+    # The first character of `.RECIPEPREFIX`. Empty and unset both mean a tab.
+    recipe_prefix: str = "\t"
+    # A command-line `.RECIPEPREFIX` beats a later non-override assignment.
+    prefix_from_cli: bool = False
+    # Names a makefile assigned. A command-line `=` is not in this set.
+    makefile_set: set = field(default_factory=set)
+    # Makefile `override` names. Those beat a command-line value.
+    var_override: set = field(default_factory=set)
 
 
 # Suffixes GNU make 4.3 actually searches while it remakes a makefile.
@@ -553,6 +569,113 @@ def _strip_var_prefixes(text: str) -> tuple:
     return text, exported, private
 
 
+def _line_has_override(line: str) -> bool:
+    """True when `override` is one of the prefixes on this assignment."""
+    text = line.strip()
+    while text:
+        if text.startswith("override "):
+            return True
+        if text.startswith("export ") or text.startswith("private "):
+            text = text.split(" ", 1)[1].lstrip()
+            continue
+        return False
+    return False
+
+
+def _recipe_prefix_char(value: str) -> str:
+    """The recipe marker make will use. An empty value is a tab."""
+    if not value:
+        return "\t"
+    return value[0]
+
+
+def _split_shellflags(text: str) -> List[str]:
+    """Words of `.SHELLFLAGS`, keeping a quoted or backslash-escaped argument."""
+    words: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == quote:
+                quote = ""
+            elif char == "\\" and quote != "'" and index + 1 < len(text):
+                buf.append(text[index + 1])
+                index += 2
+                continue
+            else:
+                buf.append(char)
+            index += 1
+            continue
+        if char in " \t":
+            if buf:
+                words.append("".join(buf))
+                buf = []
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(text):
+            buf.append(text[index + 1])
+            index += 2
+            continue
+        buf.append(char)
+        index += 1
+    if buf:
+        words.append("".join(buf))
+    return words
+
+
+def _shellflags_effect(flags: str) -> tuple:
+    """`(script, recipe_is_the_command)` for this `.SHELLFLAGS` value.
+
+    `sh -c script recipe` runs `script`. The recipe is `$0` and is not the
+    command. `-c` with no following word, or a following word that is itself
+    a flag (`-c -x`), runs the recipe. No `-c` at all, including empty flags,
+    passes the recipe to the shell as a filename.
+    """
+    words = _split_shellflags(flags) if flags.strip() else []
+    for index, word in enumerate(words):
+        if word.startswith("-") and not word.startswith("--") and "c" in word[1:]:
+            nxt = words[index + 1] if index + 1 < len(words) else None
+            if nxt is not None and not nxt.startswith("-"):
+                return nxt, False
+            return "", True
+    return "", False
+
+
+def _effective_shellflags(parsed: "_MakeFile", rule: Optional["_Rule"], command_line: Dict[str, str]) -> str:
+    """The `.SHELLFLAGS` make will pass when this target's recipe starts.
+
+    A target `override` beats the command line. A global `override` does too,
+    and it beats a target value that is not `override`. The command line beats
+    every non-override assignment. A target value beats the global makefile.
+    Neither set means `-c`, so the recipe itself is the command.
+    """
+    cli = command_line.get(".SHELLFLAGS")
+    target = None
+    target_override = False
+    if rule is not None and ".SHELLFLAGS" in rule.local:
+        target = rule.local[".SHELLFLAGS"]
+        target_override = ".SHELLFLAGS" in rule.local_override
+    global_value = parsed.variables.get(".SHELLFLAGS") if ".SHELLFLAGS" in parsed.makefile_set else None
+    global_override = ".SHELLFLAGS" in parsed.var_override and global_value is not None
+    if target is not None and target_override:
+        return target
+    if global_override and global_value is not None:
+        return global_value
+    if cli is not None:
+        return cli
+    if target is not None:
+        return target
+    if global_value is not None:
+        return global_value
+    return "-c"
+
+
 def _assignment(line: str) -> Optional[tuple]:
     """`(name, operator, value, exported)` or None.
 
@@ -749,7 +872,7 @@ def _apply_immediate(parsed: _MakeFile, op: str, value: str, pending: List[str])
     return value
 
 
-def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
+def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile, *, from_file: bool = True) -> None:
     pending: List[str] = list(lines)
     depth = 0
     while pending and depth < 4:
@@ -778,10 +901,11 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 else:
                     define_lines.append(raw_line)
                 continue
-            if raw_line.startswith("\t") and rule_targets:
+            prefix = parsed.recipe_prefix or "\t"
+            if raw_line.startswith(prefix) and rule_targets:
                 if not _conds_live(frames):
                     continue
-                recipe = raw_line[1:]
+                recipe = raw_line[len(prefix):]
                 for target in rule_targets:
                     parsed.rules.setdefault(target, _Rule()).recipes.append(recipe)
                 continue
@@ -893,14 +1017,21 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 if specific is not None:
                     name, op, value, exported, private = specific
                     value = _apply_immediate(parsed, op, value, pending)
+                    overrides_value = _line_has_override(rest)
                     for target in targets:
                         item = parsed.rules.setdefault(target, _Rule())
                         item.local[name] = value
+                        if overrides_value:
+                            item.local_override.add(name)
+                        else:
+                            item.local_override.discard(name)
                         if exported:
                             item.exported.add(name)
                             item.unexported.discard(name)
                         if private:
                             item.private.add(name)
+                    # A target-specific line does not start a recipe. The next
+                    # tab line is "recipe commences before first target".
                     rule_targets = []
                     continue
                 inline = ""
@@ -951,6 +1082,16 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 else:
                     value = _apply_immediate(parsed, op, value, pending)
                 parsed.variables[name] = value
+                if from_file:
+                    parsed.makefile_set.add(name)
+                    if _line_has_override(line):
+                        parsed.var_override.add(name)
+                    else:
+                        parsed.var_override.discard(name)
+                if name == ".RECIPEPREFIX" and (
+                    _line_has_override(line) or not parsed.prefix_from_cli
+                ):
+                    parsed.recipe_prefix = _recipe_prefix_char(value)
                 if exported:
                     parsed.exported.add(name)
                     parsed.unexported.discard(name)
@@ -1849,6 +1990,13 @@ def _dry_graph_reason(
             return None
         rebuilt.add(target)
         variables = {**parsed.variables, **(rule.local if rule else {}), **recipe_rule.local}
+        recipe_runs = _shellflags_effect(
+            _expand_make(_effective_shellflags(parsed, rule, command_line), variables)
+        )[1]
+        if not recipe_runs:
+            # `-n` does not run the replacement script, and it does not expand
+            # the recipe that is only `$0`.
+            return None
         for recipe in recipe_rule.recipes:
             expanded = _expand_make(recipe, variables)
             reason = _fragment_reason(
@@ -2234,7 +2382,28 @@ def _check_make_targets(
         if recipe_rule is not None:
             variables = {**parsed.variables, **rule.local, **recipe_rule.local}
             runs_shell = False
+            flags = _expand_make(
+                _effective_shellflags(parsed, rule, command_line), variables,
+            )
+            script, recipe_runs = _shellflags_effect(flags)
+            reason = _fragment_reason(
+                flags, directory, root, ".SHELLFLAGS", runs=False,
+            )
+            if reason:
+                return reason
+            if script:
+                reason = _fragment_reason(
+                    script, directory, root, ".SHELLFLAGS", runs=True,
+                )
+                if reason:
+                    return reason
             for recipe in recipe_rule.recipes:
+                if not recipe_runs:
+                    # The recipe is `$0`, not the command. Make does not expand
+                    # `$(shell)` in that text. The shell still starts.
+                    if script or recipe.strip():
+                        runs_shell = True
+                    continue
                 expanded = _expand_make(recipe, variables)
                 if _dangerous_recipe(expanded):
                     return f"Makefile 目标 {target} 的配方含高危命令，已拒绝执行"
@@ -2574,8 +2743,11 @@ def _make_block(
     parsed = _MakeFile()
     parsed.variables.update(invoke.overrides)
     parsed.command_line = dict(invoke.command_line)
+    if ".RECIPEPREFIX" in parsed.command_line:
+        parsed.recipe_prefix = _recipe_prefix_char(parsed.command_line[".RECIPEPREFIX"])
+        parsed.prefix_from_cli = True
     if invoke.evals:
-        _parse_make_lines(invoke.evals, parsed)
+        _parse_make_lines(invoke.evals, parsed, from_file=False)
     # Not the same set as the main makefile: `MAKEFILES=Makefile` is read
     # again below, and that second read is what sets the default goal.
     extra_seen: set = set()

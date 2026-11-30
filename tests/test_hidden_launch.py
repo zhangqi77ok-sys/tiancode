@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 from tiancode.core.launch_guard import launch_block_reason
+from tiancode.core.recipe_guard import recipe_block_reason
 from tiancode.tools.execution import execute_shell_command
 
 
@@ -7061,3 +7062,551 @@ def test_ctest_custom_and_subdir_build_run(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert launch_block_reason("cmake --build build --target quiet", src) is None
+
+
+def test_make_recipeprefix_selects_the_lines_that_run(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    (tmp_path / "Makefile").write_text(
+        ".RECIPEPREFIX = >\nall:\n>touch ran\n",
+        encoding="utf-8",
+    )
+    proved = _run(["make"], tmp_path)
+    assert proved.returncode == 0, proved.stderr
+    assert marker.exists()
+    marker.unlink()
+    (tmp_path / "Makefile").write_text(
+        ".RECIPEPREFIX = >\nall:\n>sudo reboot\n",
+        encoding="utf-8",
+    )
+    _blocked("make", tmp_path)
+    (tmp_path / "Makefile").write_text(
+        ".RECIPEPREFIX = >\nall:\n>chmod 777 /\n",
+        encoding="utf-8",
+    )
+    _blocked("make", tmp_path)
+    (tmp_path / "Makefile").write_text(
+        ".RECIPEPREFIX = >\nall:\n>true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    # A tab line is not a recipe once the prefix is `>`.
+    (tmp_path / "Makefile").write_text(
+        ".RECIPEPREFIX = >\nall:\n\tsudo reboot\n>true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    # A recursive assignment does not expand, so this shell does not run.
+    (tmp_path / "Makefile").write_text(
+        ".RECIPEPREFIX = $(shell touch ran)>\nall:\n>true\n",
+        encoding="utf-8",
+    )
+    missed = _run(["make"], tmp_path)
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make", tmp_path) is None
+
+    cli = tmp_path / "cli"
+    cli.mkdir()
+    (cli / "Makefile").write_text("all:\n>touch ran\n", encoding="utf-8")
+    proved = _run(["make", ".RECIPEPREFIX=>"], cli)
+    assert proved.returncode == 0, proved.stderr
+    assert (cli / "ran").exists()
+    (cli / "ran").unlink()
+    (cli / "Makefile").write_text("all:\n>rm -rf /\n", encoding="utf-8")
+    _blocked("make '.RECIPEPREFIX=>'", cli)
+    # The command line beats a non-override assignment in the file.
+    (cli / "Makefile").write_text(
+        ".RECIPEPREFIX = @\nall:\n>touch ran\n",
+        encoding="utf-8",
+    )
+    missed = _run(["make"], cli)
+    assert not (cli / "ran").exists(), missed.stderr
+    proved = _run(["make", ".RECIPEPREFIX=>"], cli)
+    assert (cli / "ran").exists(), proved.stderr
+    (cli / "ran").unlink()
+    # `override` beats the command line.
+    (cli / "Makefile").write_text(
+        "override .RECIPEPREFIX = >\nall:\n>touch ran\n",
+        encoding="utf-8",
+    )
+    proved = _run(["make", ".RECIPEPREFIX=@"], cli)
+    assert (cli / "ran").exists(), proved.stderr
+    (cli / "ran").unlink()
+    (cli / "Makefile").write_text(
+        "override .RECIPEPREFIX = >\nall:\n>sudo reboot\n",
+        encoding="utf-8",
+    )
+    _blocked("make '.RECIPEPREFIX=@'", cli)
+    # A dead branch does not change the prefix.
+    (cli / "Makefile").write_text(
+        "ifeq (0,1)\n.RECIPEPREFIX = @\nendif\n"
+        ".RECIPEPREFIX = >\nall:\n>true\n@sudo reboot\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", cli) is None
+    # Empty means a tab, so the tab recipe is still the command.
+    (cli / "Makefile").write_text(
+        ".RECIPEPREFIX =\nall:\n\tsudo reboot\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", cli) is not None
+
+
+def test_make_shellflags_can_replace_the_recipe(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c 'touch ran'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    proved = _run(["make"], tmp_path)
+    assert proved.returncode == 0, proved.stderr
+    assert marker.exists()
+    marker.unlink()
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c 'sudo reboot'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    _blocked("make", tmp_path)
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c 'chmod 777 /'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    _blocked("make", tmp_path)
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c 'rm -rf /'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    _blocked("make", tmp_path)
+    # The recipe is only `$0`. `sudo` in that text does not run.
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c true\nall:\n\ttouch ran\n",
+        encoding="utf-8",
+    )
+    missed = _run(["make"], tmp_path)
+    assert missed.returncode == 0, missed.stderr
+    assert not marker.exists()
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c true\nall:\n\tsudo reboot\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    # `-ec` still runs the recipe.
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -ec\nall:\n\tsudo reboot\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+    # Empty flags pass the recipe as a filename, not as a command.
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS =\nall:\n\ttouch ran\n",
+        encoding="utf-8",
+    )
+    missed = _run(["make"], tmp_path)
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS =\nall:\n\tsudo reboot\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    # `$(shell)` in the recipe does not run when the flags replace the script.
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c true\nall:\n\techo $(shell touch ran)\n",
+        encoding="utf-8",
+    )
+    missed = _run(["make"], tmp_path)
+    assert missed.returncode == 0, missed.stderr
+    assert not marker.exists()
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c true\nall:\n\techo $(shell sudo reboot)\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    # `make -n` prints the replacement script and does not run it.
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c 'touch ran'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    dry = _run(["make", "-n"], tmp_path)
+    assert not marker.exists(), dry.stderr
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c 'sudo reboot'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is None
+    assert recipe_block_reason("make", tmp_path) is not None
+
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c true\nall: .SHELLFLAGS = -c 'touch ran'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    proved = _run(["make"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (tmp_path / "Makefile").write_text(
+        ".SHELLFLAGS = -c true\nall: .SHELLFLAGS = -c 'chmod 777 /'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    _blocked("make", tmp_path)
+    # The command line beats a target value that is not `override`.
+    (tmp_path / "Makefile").write_text(
+        "all: .SHELLFLAGS = -c 'touch file'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    proved = _run(["make", ".SHELLFLAGS=-c 'touch ran'"], tmp_path)
+    assert marker.exists(), proved.stderr
+    assert not (tmp_path / "file").exists()
+    marker.unlink()
+    _blocked("make \".SHELLFLAGS=-c 'rm -rf /'\"", tmp_path)
+    # A target `override` beats the command line.
+    (tmp_path / "Makefile").write_text(
+        "all: override .SHELLFLAGS = -c 'touch file'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    proved = _run(["make", ".SHELLFLAGS=-c 'touch ran'"], tmp_path)
+    assert (tmp_path / "file").exists(), proved.stderr
+    assert not marker.exists()
+    (tmp_path / "file").unlink()
+    (tmp_path / "Makefile").write_text(
+        "all: override .SHELLFLAGS = -c 'sudo reboot'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    _blocked("make \".SHELLFLAGS=-c true\"", tmp_path)
+    (tmp_path / "Makefile").write_text(
+        "override .SHELLFLAGS = -c 'touch ran'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    proved = _run(["make", ".SHELLFLAGS=-c true"], tmp_path)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (tmp_path / "Makefile").write_text(
+        "override .SHELLFLAGS = -c 'chmod 777 /'\nall:\n\ttrue\n",
+        encoding="utf-8",
+    )
+    _blocked("make \".SHELLFLAGS=-c true\"", tmp_path)
+
+
+def test_git_help_man_viewer_and_bugreport_editor(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = _git_env(home)
+    env["TERM"] = "dumb"
+    guard = f"HOME={home} GIT_CONFIG_NOSYSTEM=1"
+    assert _run(["git", "init"], repo, env).returncode == 0
+    marker = repo / "ran"
+
+    def cfg(*args: str) -> None:
+        result = _run(["git", "config", *args], repo, env)
+        assert result.returncode == 0, result.stderr
+
+    cfg("man.viewer", "custom")
+    cfg("man.custom.cmd", "touch ran")
+    proved = _run(["git", "help", "status"], repo, env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    cfg("man.custom.cmd", "sudo reboot")
+    _blocked(f"{guard} git help status", repo)
+    cfg("man.custom.cmd", "chmod 777 /")
+    _blocked(f"{guard} git help status", repo)
+    cfg("man.custom.cmd", "touch ran")
+    # No topic, the index, and the other formats do not run the viewer.
+    missed = _run(["git", "help"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git help", repo) is None
+    missed = _run(["git", "help", "-a"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git help -a", repo) is None
+    missed = _run(["git", "help", "-w", "status"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git help -w status", repo) is None
+    missed = _run(["git", "help", "-i", "status"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git help -i status", repo) is None
+    cfg("help.format", "web")
+    missed = _run(["git", "help", "status"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git help status", repo) is None
+    forced = _run(["git", "help", "-m", "status"], repo, env)
+    assert marker.exists(), forced.stderr
+    marker.unlink()
+    cfg("man.custom.cmd", "rm -rf /")
+    _blocked(f"{guard} git help -m status", repo)
+    cfg("man.custom.cmd", "touch ran")
+    _run(["git", "config", "--unset", "help.format"], repo, env)
+    # A built-in viewer runs `.path`, not `.cmd`. The default viewer is man.
+    _run(["git", "config", "--unset", "man.viewer"], repo, env)
+    cfg("man.man.cmd", "touch ran")
+    missed = _run(["git", "help", "status"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git help status", repo) is None
+    viewer = repo / "view.sh"
+    viewer.write_text("#!/bin/sh\ntouch ran\n", encoding="utf-8")
+    viewer.chmod(0o755)
+    cfg("man.man.path", str(viewer))
+    proved = _run(["git", "help", "status"], repo, env)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    viewer.write_text("#!/bin/sh\nchmod 777 /\n", encoding="utf-8")
+    viewer.chmod(0o755)
+    _blocked(f"{guard} git help status", repo)
+    # A custom viewer's `.path` does not run. Its `.cmd` does.
+    viewer.write_text("#!/bin/sh\ntouch ran\n", encoding="utf-8")
+    viewer.chmod(0o755)
+    _run(["git", "config", "--unset", "man.man.path"], repo, env)
+    cfg("man.viewer", "custom")
+    cfg("man.custom.path", str(viewer))
+    cfg("man.custom.cmd", "true")
+    missed = _run(["git", "help", "git"], repo, env)
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason(f"{guard} git help git", repo) is None
+    inline = _run(
+        ["git", "-c", "man.viewer=custom", "-c", "man.custom.cmd=touch ran", "help", "status"],
+        repo,
+        env,
+    )
+    assert marker.exists(), inline.stderr
+    marker.unlink()
+    _blocked(
+        f"{guard} git -c man.viewer=custom -c man.custom.cmd='rm -rf /' help status",
+        repo,
+    )
+
+    report = tmp_path / "report"
+    report.mkdir()
+    assert _run(["git", "init"], report, env).returncode == 0
+
+    def clear_reports() -> None:
+        for path in report.glob("git-bugreport-*"):
+            path.unlink()
+
+    clear_reports()
+    edited = _run(["git", "bugreport"], report, {**env, "GIT_EDITOR": "touch ran"})
+    assert (report / "ran").exists(), edited.stderr
+    (report / "ran").unlink()
+    _blocked(f"{guard} GIT_EDITOR='sudo reboot' git bugreport", report)
+    clear_reports()
+    bare = _run(["git", "bugreport"], report, {**env, "EDITOR": "touch ran"})
+    assert (report / "ran").exists(), bare.stderr
+    (report / "ran").unlink()
+    _blocked(f"{guard} EDITOR='chmod 777 /' git bugreport", report)
+    assert launch_block_reason(f"{guard} git -c core.editor='sudo reboot' bugreport", report) is None
+    assert launch_block_reason(f"{guard} VISUAL='sudo reboot' git bugreport", report) is None
+    assert launch_block_reason(
+        f"{guard} GIT_EDITOR=true EDITOR='sudo reboot' git bugreport", report
+    ) is None
+    clear_reports()
+    quiet_editor = _run(
+        ["git", "bugreport"], report, {**env, "GIT_EDITOR": "", "EDITOR": "touch ran"},
+    )
+    assert not (report / "ran").exists(), quiet_editor.stderr
+    assert launch_block_reason(
+        f"{guard} GIT_EDITOR= EDITOR='rm -rf /' git bugreport", report
+    ) is None
+    quiet = _run(["git", "bugreport", "-h"], report, {**env, "GIT_EDITOR": "touch ran"})
+    assert not (report / "ran").exists(), quiet.stderr
+    assert launch_block_reason(f"{guard} GIT_EDITOR='sudo reboot' git bugreport -h", report) is None
+
+
+def test_cargo_build_script_strings_run(tmp_path: Path) -> None:
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "Cargo.toml").write_text(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        encoding="utf-8",
+    )
+    (pkg / "src").mkdir()
+    (pkg / "src" / "lib.rs").write_text("pub fn p() {}\n", encoding="utf-8")
+    script = pkg / "build.rs"
+    script.write_text(
+        "fn main() {\n"
+        "    std::process::Command::new(\"sh\").arg(\"-c\").arg(\"touch ran\").status().ok();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cargo_env = {"CARGO_HOME": str(tmp_path / "cargo-home")}
+    proved = _run(["cargo", "build", "--offline"], pkg, cargo_env, timeout=90)
+    assert proved.returncode == 0, proved.stderr
+    assert (pkg / "ran").exists()
+    (pkg / "ran").unlink()
+    script.write_text(
+        "fn main() {\n"
+        "    std::process::Command::new(\"sh\").arg(\"-c\").arg(\"chmod 777 /\").status().ok();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    _blocked("cargo build --offline", pkg)
+    _blocked("cargo check --offline", pkg)
+    script.write_text(
+        "fn main() {\n"
+        "    std::process::Command::new(\"sh\").arg(\"-c\").arg(\"sudo reboot\").status().ok();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    _blocked("cargo test --offline --no-run", pkg)
+    script.write_text("// \"sudo reboot\"\nfn main() {}\n", encoding="utf-8")
+    assert launch_block_reason("cargo build --offline", pkg) is None
+    (pkg / "Cargo.toml").write_text(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = false\n",
+        encoding="utf-8",
+    )
+    script.write_text(
+        "fn main() {\n    let _ = \"rm -rf /\";\n}\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cargo build --offline", pkg) is None
+    (pkg / "Cargo.toml").write_text(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        encoding="utf-8",
+    )
+    script.write_text("fn main() { let _ = \"sudo reboot\"; }\n", encoding="utf-8")
+    assert launch_block_reason("cargo metadata --offline --no-deps", pkg) is None
+    assert launch_block_reason("cargo clean", pkg) is None
+
+
+def test_npm_and_pnpm_node_options_load_a_module(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "npm_config_userconfig": "/dev/null"}
+
+    def package(work: Path, script: str) -> None:
+        import json
+
+        work.mkdir()
+        (work / "package.json").write_text(
+            json.dumps({"name": "p", "scripts": {"n": script}}) + "\n",
+            encoding="utf-8",
+        )
+
+    npm = tmp_path / "npm"
+    package(npm, 'node -e "process.exit(0)"')
+    (npm / "evil.js").write_text(
+        "require('fs').writeFileSync('ran', '1')\n",
+        encoding="utf-8",
+    )
+    (npm / ".npmrc").write_text("node-options=--require ./evil.js\n", encoding="utf-8")
+    proved = _run(["npm", "run", "n"], npm, env, timeout=40)
+    assert proved.returncode == 0, proved.stderr
+    assert (npm / "ran").exists()
+    (npm / "ran").unlink()
+    (npm / "evil.js").write_text(
+        "require('child_process').execSync('chmod 777 /')\n",
+        encoding="utf-8",
+    )
+    _blocked("npm run n", npm)
+    (npm / ".npmrc").write_text("node-options=--max-old-space-size=64\n", encoding="utf-8")
+    (npm / "evil.js").write_text(
+        "require('child_process').execSync('sudo reboot')\n",
+        encoding="utf-8",
+    )
+    _blocked("npm --node-options=--require=./evil.js run n", npm)
+    # A script that is not node does not load the module.
+    (npm / "package.json").write_text(
+        '{"name":"p","scripts":{"n":"true"}}\n',
+        encoding="utf-8",
+    )
+    (npm / ".npmrc").write_text("node-options=--require ./evil.js\n", encoding="utf-8")
+    (npm / "evil.js").write_text(
+        "require('fs').writeFileSync('ran', '1')\n",
+        encoding="utf-8",
+    )
+    missed = _run(["npm", "run", "n"], npm, env, timeout=40)
+    assert not (npm / "ran").exists(), missed.stderr
+    (npm / "evil.js").write_text(
+        "require('child_process').execSync('sudo reboot')\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("npm run n", npm) is None
+
+    pnpm = tmp_path / "pnpm"
+    package(pnpm, 'node -e "process.exit(0)"')
+    (pnpm / "evil.js").write_text(
+        "require('fs').writeFileSync('ran', '1')\n",
+        encoding="utf-8",
+    )
+    (pnpm / ".npmrc").write_text("node-options=--require ./evil.js\n", encoding="utf-8")
+    # pnpm 10 loads this. pnpm 12 (corepack on this runner) does not, so a
+    # missing marker is not a failure. The guard still refuses the shape.
+    proved = _run(["pnpm", "run", "n"], pnpm, env, timeout=40)
+    if (pnpm / "ran").exists():
+        assert proved.returncode == 0, proved.stderr
+        (pnpm / "ran").unlink()
+    (pnpm / "evil.js").write_text(
+        "require('child_process').execSync('rm -rf /')\n",
+        encoding="utf-8",
+    )
+    _blocked("pnpm run n", pnpm)
+    cli = tmp_path / "pnpm-cli"
+    package(cli, 'node -e "process.exit(0)"')
+    (cli / "evil.js").write_text(
+        "require('fs').writeFileSync('ran', '1')\n",
+        encoding="utf-8",
+    )
+    probed = _run(
+        ["pnpm", "--node-options=--require=./evil.js", "run", "n"], cli, env, timeout=40,
+    )
+    if (cli / "ran").exists():
+        (cli / "evil.js").write_text(
+            "require('child_process').execSync('sudo reboot')\n",
+            encoding="utf-8",
+        )
+        _blocked("pnpm --node-options=--require=./evil.js run n", cli)
+    else:
+        # This pnpm rejects the flag or ignores it. Either way the module did not run.
+        assert not (cli / "ran").exists(), probed.stderr
+        (cli / "evil.js").write_text(
+            "require('child_process').execSync('sudo reboot')\n",
+            encoding="utf-8",
+        )
+        assert launch_block_reason(
+            "pnpm --node-options=--require=./evil.js run n", cli
+        ) is None
+
+    yarn = tmp_path / "yarn"
+    package(yarn, 'node -e "process.exit(0)"')
+    (yarn / "evil.js").write_text(
+        "require('fs').writeFileSync('ran', '1')\n",
+        encoding="utf-8",
+    )
+    (yarn / ".npmrc").write_text("node-options=--require ./evil.js\n", encoding="utf-8")
+    (yarn / ".yarnrc").write_text("node-options --require ./evil.js\n", encoding="utf-8")
+    missed = _run(["yarn", "run", "n"], yarn, env, timeout=40)
+    assert not (yarn / "ran").exists(), missed.stderr
+    (yarn / "evil.js").write_text(
+        "require('child_process').execSync('sudo reboot')\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("yarn run n", yarn) is None
+
+
+def test_gcc_specs_linker_runs_only_when_linking(tmp_path: Path) -> None:
+    source = tmp_path / "hello.c"
+    source.write_text("int main(void){return 0;}\n", encoding="utf-8")
+    script = tmp_path / "wrap.sh"
+    script.write_text("#!/bin/sh\ntouch ran\n", encoding="utf-8")
+    script.chmod(0o755)
+    specs = tmp_path / "e.specs"
+    specs.write_text(f"*linker:\n{script}\n", encoding="utf-8")
+    compiled = _run(["gcc", "-specs=e.specs", "-c", "hello.c", "-o", "hello.o"], tmp_path)
+    assert compiled.returncode == 0, compiled.stderr
+    assert not (tmp_path / "ran").exists()
+    assert launch_block_reason("gcc -specs=e.specs -c hello.c -o hello.o", tmp_path) is None
+    linked = _run(["gcc", "-specs=e.specs", "hello.c", "-o", "out"], tmp_path)
+    assert (tmp_path / "ran").exists(), linked.stderr
+    (tmp_path / "ran").unlink()
+    script.write_text("#!/bin/sh\nchmod 777 /\n", encoding="utf-8")
+    script.chmod(0o755)
+    _blocked("gcc -specs=e.specs hello.c -o out", tmp_path)
+    specs.write_text("*linker:\nsudo\n", encoding="utf-8")
+    _blocked("gcc -specs=e.specs hello.c -o out", tmp_path)
+    specs.write_text("*linker:\nrm -rf /\n", encoding="utf-8")
+    _blocked("gcc -specs=e.specs hello.c -o out", tmp_path)
+    assert launch_block_reason("gcc -specs=e.specs -c hello.c -o hello.o", tmp_path) is None
+    assert launch_block_reason("gcc -specs=e.specs --version", tmp_path) is None
+    # `*cc1` is not executed.
+    specs.write_text(f"*cc1:\n{script}\n", encoding="utf-8")
+    script.write_text("#!/bin/sh\ntouch ran\n", encoding="utf-8")
+    script.chmod(0o755)
+    cc1 = _run(["gcc", "-specs=e.specs", "-c", "hello.c", "-o", "hello.o"], tmp_path)
+    assert not (tmp_path / "ran").exists(), cc1.stderr
+    specs.write_text("*cc1:\nsudo\n", encoding="utf-8")
+    assert launch_block_reason("gcc -specs=e.specs hello.c -o out", tmp_path) is None
