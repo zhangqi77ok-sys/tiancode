@@ -12,6 +12,7 @@ from tiancode.core.permissions import PermissionGuard
 READ_ONLY_TOOLS: FrozenSet[str] = frozenset({
     "grep_search",
     "read_file",
+    "read_skill",
     "list_files",
     "get_repo_map",
     "web_fetch",
@@ -134,12 +135,43 @@ class SafeToolDispatcher:
     def _parse_args(raw_args: Any) -> Any:
         if raw_args is None:
             return {}
+        parsed = raw_args
         if isinstance(raw_args, str):
             try:
-                return json.loads(raw_args)
+                parsed = json.loads(raw_args)
             except Exception:
                 return raw_args
-        return raw_args
+        if isinstance(parsed, dict):
+            return {k: SafeToolDispatcher._coerce_json_value(v) for k, v in parsed.items()}
+        return parsed
+
+    @staticmethod
+    def _coerce_json_value(val: Any) -> Any:
+        """Unpack a JSON-stringified list/dict argument value into native Python data."""
+        if not isinstance(val, str):
+            return val
+        stripped = val.strip()
+        if not ((stripped.startswith("[") and stripped.endswith("]")) or (stripped.startswith("{") and stripped.endswith("}"))):
+            return val
+        try:
+            decoded = json.loads(stripped)
+        except Exception:
+            return val
+        return decoded if isinstance(decoded, (list, dict)) else val
+
+    @staticmethod
+    def _format_schema_hint(tool_obj: Any) -> str:
+        """Extract concise expected parameter hints from a tool's args_schema."""
+        schema = getattr(tool_obj, "args_schema", None)
+        fields = getattr(schema, "model_fields", None) or getattr(schema, "__fields__", None)
+        if not isinstance(fields, dict) or not fields:
+            return ""
+        parts = []
+        for fname, finfo in list(fields.items())[:8]:
+            ann = getattr(finfo, "annotation", None)
+            type_name = getattr(ann, "__name__", str(ann)) if ann is not None else "any"
+            parts.append(f"{fname}:{type_name}")
+        return f" | 期望参数: ({', '.join(parts)})"
 
     def _execute_single(self, tc: Dict[str, Any]) -> ToolMessage:
         name = str(tc.get("name", "unknown"))
@@ -157,7 +189,8 @@ class SafeToolDispatcher:
             text = raw if isinstance(raw, str) else str(raw)
             return ToolMessage(content=text, tool_call_id=call_id, name=name)
         except Exception as exc:
-            msg = f"❌ 工具 '{name}' 参数或执行异常: {exc}"
+            hint = self._format_schema_hint(tool_obj)
+            msg = f"❌ 工具 '{name}' 参数或执行异常: {exc}{hint}"
             return ToolMessage(content=msg, tool_call_id=call_id, name=name)
 
     def __call__(self, state: Dict[str, Any]) -> Dict[str, List[ToolMessage]]:

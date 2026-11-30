@@ -53,6 +53,7 @@ ApprovalPromptFn = Callable[[str, Dict[str, Any]], Union[PermissionDecision, App
 
 SAFE_READ_TOOLS = frozenset({
     "read_file",
+    "read_skill",
     "grep_search",
     "list_files",
     "get_repo_map",

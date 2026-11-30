@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import socket
 from dataclasses import dataclass
@@ -16,6 +17,22 @@ from langchain_core.tools import BaseTool, tool
 _BLOCKED_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
 _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg"})
 _BLOCK_TAGS = frozenset({"p", "div", "section", "article", "li", "tr", "h1", "h2", "h3", "h4", "br", "title"})
+_NOISY_JSON_KEYS = frozenset({"_highlightResult", "_snippetResult", "raw_html"})
+
+
+def _clean_json_noise(obj: Any, depth: int = 0) -> Any:
+    """Strip noisy search engine highlight/snippet/raw_html fields recursively."""
+    if depth > 12:
+        return obj
+    if isinstance(obj, dict):
+        return {
+            k: _clean_json_noise(v, depth + 1)
+            for k, v in obj.items()
+            if k not in _NOISY_JSON_KEYS
+        }
+    if isinstance(obj, list):
+        return [_clean_json_noise(item, depth + 1) for item in obj]
+    return obj
 
 
 class _HtmlTextExtractor(HTMLParser):
@@ -144,12 +161,19 @@ def _request_url_for_ip(url: str, ip: str) -> str:
 def _extract_body_text(resp: Any) -> str:
     ctype = (resp.headers.get("content-type") or resp.headers.get("Content-Type") or "").lower()
     text = getattr(resp, "text", "") or ""
-    if "html" not in ctype:
-        return text.strip()
-    parser = _HtmlTextExtractor()
-    parser.feed(text)
-    parser.close()
-    return parser.get_text()
+    if "html" in ctype:
+        parser = _HtmlTextExtractor()
+        parser.feed(text)
+        parser.close()
+        return parser.get_text()
+    stripped = text.strip()
+    if not ("json" in ctype or stripped.startswith(("{", "["))):
+        return stripped
+    try:
+        cleaned = _clean_json_noise(json.loads(stripped))
+        return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return stripped
 
 
 def fetch_url_content(

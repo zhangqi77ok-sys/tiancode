@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import yaml
 
 from tiancode.skills.models import Skill
@@ -125,7 +125,7 @@ class SkillLoader:
 
         lines = [
             "\n【可用扩展技能 (Skills)】",
-            "以下为当前项目已安装的专家技能。当任务涉及对应领域时，请主动调用 read_file 工具查阅对应文件以获取专家级规范：",
+            "以下为当前已安装的专家技能。当任务涉及对应领域时，请主动调用 read_skill 工具查阅对应技能规范（项目技能与全局技能均可直接读取）：",
         ]
         for s in skills:
             rel_or_abs = (
@@ -136,3 +136,36 @@ class SkillLoader:
             lines.append(f"- **{s.name}** (`{rel_or_abs}`): {s.description}")
 
         return "\n".join(lines)
+
+    def read_skill(self, skill_name: str) -> str:
+        """Read full markdown body of a validated workspace or global skill by name."""
+        target = (skill_name or "").strip().strip("`\"' ").lower()
+        skills = self.load_all_skills()
+        if not target:
+            available = ", ".join(s.name for s in skills) or "无"
+            return f"请提供技能名称 (skill_name)。当前可用技能: {available}"
+
+        matched = next((s for s in skills if s.name.lower() == target), None)
+        if matched is None:
+            available = ", ".join(s.name for s in skills) or "无"
+            return f"未找到名为 '{skill_name}' 的技能。当前可用技能: {available}"
+
+        scope = "全局技能" if matched.is_global else "项目技能"
+        body = matched.get_body() or matched.raw_content.strip()
+        return f"# Skill: {matched.name} ({scope})\n来源路径: {matched.file_path}\n\n{body}"
+
+
+def create_skill_tools(skill_loader: SkillLoader) -> List[Any]:
+    """Create read-only whitelist tools for inspecting validated workspace and global skills."""
+    from langchain_core.tools import tool
+
+    @tool
+    def read_skill(skill_name: str) -> str:
+        """读取已验证的项目技能或全局技能 (~/.tiancode/skills) 完整规范文档。
+
+        Args:
+            skill_name: 技能名称（与【可用扩展技能 (Skills)】列表中的名称一致）。
+        """
+        return skill_loader.read_skill(skill_name)
+
+    return [read_skill]

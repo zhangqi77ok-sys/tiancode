@@ -1,7 +1,9 @@
 """Core LangGraph-powered orchestration engine for TianCode."""
 
 import logging
+import re
 import signal
+import time
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Union
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -150,6 +152,7 @@ class TianCodeEngine:
 
     def _register_tools(self) -> None:
         """Rebuild all engine tool closures from current settings."""
+        from tiancode.skills.loader import create_skill_tools
         from tiancode.tools.git_ops import create_git_tools
         from tiancode.tools.memory_ops import create_memory_tools
         from tiancode.tools.plan_ops import create_plan_tools
@@ -158,6 +161,7 @@ class TianCodeEngine:
 
         self.tools = [
             *create_file_tools(self.snapshot_store, self.settings.work_dir, auto_heal=self.settings.auto_heal),
+            *create_skill_tools(self.skill_loader),
             *create_git_tools(self.settings.work_dir),
             *create_execution_tools(self.settings.work_dir, self.settings.timeout_seconds),
             *create_plan_tools(self.planner),
@@ -211,7 +215,7 @@ class TianCodeEngine:
     def reload_llm(self) -> None:
         """Re-initialize LLM client, tool closures, and state machine when settings update."""
         self._register_tools()
-        llm_timeout = max(30.0, float(self.settings.timeout_seconds) * 2)
+        llm_timeout = max(120.0, float(self.settings.timeout_seconds) * 4)
         self.llm = ReasonerChatOpenAI(
             model=self.settings.model,
             api_key=self.settings.api_key or "sk-dummy",
@@ -314,11 +318,7 @@ class TianCodeEngine:
 
         try:
             try:
-                for item in self.graph.stream({"messages": [HumanMessage(content=prompt)]}, config=config, stream_mode="messages"):
-                    if isinstance(item, tuple) and len(item) == 2:
-                        yield from self._iter_message_events(item[0], item[1], seen_tools, splitter)
-                    elif isinstance(item, dict):
-                        yield item
+                yield from self._stream_graph_with_retry(prompt, config, seen_tools, splitter)
             except GraphRecursionError:
                 yield {"type": "token", "content": "\n\n⚠️ [已达单轮推理步数上限 (50 步)，已保存当前分析进度；可继续追问或拆分子任务推进]\n"}
             for kind, piece in splitter.flush():
@@ -337,6 +337,66 @@ class TianCodeEngine:
             except Exception as exc:
                 logging.getLogger("tiancode.engine").warning(f"中断工具调用补全失败 [{thread_id}]: {exc}")
             self._persist_session_state(thread_id, config)
+
+    @staticmethod
+    def _is_transient_stream_error(exc: Exception) -> bool:
+        """Return True only for transient network, gateway (502/503/504), timeout, or 429 errors."""
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+        if getattr(exc, "status_code", None) in (408, 429, 502, 503, 504):
+            return True
+        cls_name = type(exc).__name__.lower()
+        if any(k in cls_name for k in ("timeout", "ratelimit", "apiconnection", "remoteprotocol", "readerror")):
+            return True
+        msg = str(exc).lower()
+        return bool(re.search(r"\b(?:429|502|503|504)\b", msg)) or any(
+            k in msg for k in ("timed out", "connection reset", "connection aborted")
+        )
+
+    def _stream_graph_with_retry(
+        self,
+        prompt: str,
+        config: Dict[str, Any],
+        seen_tools: set,
+        splitter: ThinkTagStreamSplitter,
+    ) -> Generator[Dict[str, Any], None, None]:
+        """Stream LangGraph execution with bounded exponential retry on transient errors."""
+        max_retries = 2
+        stream_input: Any = {"messages": [HumanMessage(content=prompt)]}
+        for attempt in range(max_retries + 1):
+            try:
+                for item in self.graph.stream(stream_input, config=config, stream_mode="messages"):
+                    if isinstance(item, tuple) and len(item) == 2:
+                        yield from self._iter_message_events(item[0], item[1], seen_tools, splitter)
+                    elif isinstance(item, dict):
+                        yield item
+                return
+            except Exception as exc:
+                if attempt >= max_retries or not self._is_transient_stream_error(exc):
+                    raise
+                for kind, piece in splitter.flush():
+                    yield {"type": kind, "content": piece}
+                stream_input = self._prepare_stream_resume_input(prompt, config)
+                time.sleep(1.0 * (2 ** attempt))
+                yield {
+                    "type": "token",
+                    "content": f"\n\n⚠️ [网络/网关瞬断 ({type(exc).__name__})，正在第 {attempt + 1}/{max_retries} 次重连续跑...]\n",
+                }
+
+    def _prepare_stream_resume_input(self, prompt: str, config: Dict[str, Any]) -> Any:
+        """Repair interrupted tool calls and pick resume input (None if checkpoint has messages)."""
+        get_state = getattr(getattr(self, "graph", None), "get_state", None)
+        if not callable(get_state):
+            return None
+        try:
+            repair_pending_tool_calls(self, config)
+            snap = get_state(config)
+            values = getattr(snap, "values", None) or {}
+            if values.get("messages"):
+                return None
+        except Exception as repair_exc:
+            logging.getLogger("tiancode.engine").warning(f"流式瞬断状态检查/补全失败: {repair_exc}")
+        return {"messages": [HumanMessage(content=prompt)]}
 
     def resume_session(self, session_id: str) -> bool:
         """Resume a saved session from disk and restore messages, TaskPlan, and file snapshots."""
