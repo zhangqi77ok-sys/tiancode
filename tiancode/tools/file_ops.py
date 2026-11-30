@@ -148,7 +148,11 @@ def _resolve_targeted_test_cmd(work_dir: Path, base_cmd: str, filename: Optional
     return base_cmd
 
 
-def _run_post_edit_verification(work_dir: Path, filename: Optional[str] = None) -> Optional[str]:
+def _run_post_edit_verification(
+    work_dir: Path,
+    filename: Optional[str] = None,
+    timeout: int = 20,
+) -> Optional[str]:
     """Helper to detect and run project test suite for self-healing verification with safety and env scrubbing."""
     from tiancode.core.polyglot import detect_project_test_command
     from tiancode.tools.execution import execute_shell_command
@@ -157,8 +161,9 @@ def _run_post_edit_verification(work_dir: Path, filename: Optional[str] = None) 
     if not cmd:
         return None
     cmd = _resolve_targeted_test_cmd(work_dir, cmd, filename)
+    effective_timeout = max(1, int(timeout))
     try:
-        res = execute_shell_command(cmd, work_dir, timeout=8)
+        res = execute_shell_command(cmd, work_dir, timeout=effective_timeout)
     except Exception as exc:
         return f"自动化测试跳过: {str(exc)}"
     if res.exit_code == 126:
@@ -167,7 +172,7 @@ def _run_post_edit_verification(work_dir: Path, filename: Optional[str] = None) 
             return f"自动化测试安全拦截：{detail}"
         return "自动化测试安全拦截：检测到高危测试命令，已阻止执行。"
     if res.timed_out:
-        return "自动化测试超时（超过 8 秒未完成，已终止）"
+        return f"自动化测试超时（超过 {effective_timeout} 秒未完成，已终止）"
     if res.is_success:
         return f"已自动运行 '{cmd}' 单测验证通过 (100% 绿灯，无需再重复运行)"
     err_msg = (res.stderr.strip() or res.stdout.strip())[-1000:]
@@ -177,7 +182,12 @@ def _run_post_edit_verification(work_dir: Path, filename: Optional[str] = None) 
     )
 
 
-def create_file_tools(store: SnapshotStore, work_dir: Path, auto_heal: bool = True) -> List[BaseTool]:
+def create_file_tools(
+    store: SnapshotStore,
+    work_dir: Path,
+    auto_heal: bool = True,
+    verify_timeout: int = 20,
+) -> List[BaseTool]:
     """Factory to create file operation tools bound to a specific snapshot store and directory."""
 
     def _resolve(filename: str) -> Path:
@@ -278,7 +288,7 @@ def create_file_tools(store: SnapshotStore, work_dir: Path, auto_heal: bool = Tr
         hint_part = f" {line_hint}" if line_hint else ""
         summary = f"✅ 文件 '{filename}' {action_label} (+{diff.additions} / -{diff.deletions}){hint_part}"
         if auto_heal and not skip_verify:
-            test_res = _run_post_edit_verification(work_dir, filename)
+            test_res = _run_post_edit_verification(work_dir, filename, timeout=verify_timeout)
             if test_res:
                 summary += f"，{test_res}"
         return summary
@@ -308,8 +318,8 @@ def create_file_tools(store: SnapshotStore, work_dir: Path, auto_heal: bool = Tr
                 f"✅ 文件 '{filename}' 写入成功，已用普通文件替换符号链接，未读取或修改链接目标。"
                 "/undo 会把该名字还原成原来的符号链接。"
             )
-            if auto_heal:
-                test_res = _run_post_edit_verification(work_dir)
+            if auto_heal and not skip_verify:
+                test_res = _run_post_edit_verification(work_dir, timeout=verify_timeout)
                 if test_res:
                     summary += f"，{test_res}"
             return summary

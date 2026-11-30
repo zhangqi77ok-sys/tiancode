@@ -2099,9 +2099,10 @@ def create_execution_tools(work_dir: Path, timeout: int = 30) -> List["BaseTool"
 
         res = execute_python_script(resolved, work_dir=work_dir, timeout=timeout)
         if res.is_success:
-            return f"【运行成功】输出内容：\n{res.stdout.strip() if res.stdout.strip() else '(无任何控制台输出)'}"
-        else:
-            err_line = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "未知异常"
-            return f"【运行报错！请分析下方 Traceback 并修复代码】：\n{res.stderr}\n核心错误: {err_line}"
+            out = truncate_output(res.stdout.strip()) if res.stdout.strip() else "(无任何控制台输出)"
+            return f"【运行成功】输出内容：\n{out}"
+        err_text = truncate_output(res.stderr)
+        err_line = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "未知异常"
+        return f"【运行报错！请分析下方 Traceback 并修复代码】：\n{err_text}\n核心错误: {err_line}"
 
     return [shell, run_python]

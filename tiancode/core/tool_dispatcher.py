@@ -8,6 +8,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
 
 from tiancode.core.permissions import PermissionGuard
+from tiancode.tools.execution import truncate_output
 
 READ_ONLY_TOOLS: FrozenSet[str] = frozenset({
     "grep_search",
@@ -22,6 +23,7 @@ READ_ONLY_TOOLS: FrozenSet[str] = frozenset({
 
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_LOOP_REPEATS = 3
+DEFAULT_MAX_TOOL_OUTPUT_CHARS = 32_000
 
 
 class DoomLoopDetector:
@@ -96,11 +98,13 @@ class SafeToolDispatcher:
         *,
         max_loop_repeats: int = DEFAULT_MAX_LOOP_REPEATS,
         max_workers: int = DEFAULT_MAX_WORKERS,
+        max_tool_output_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
         permission_guard: Optional[PermissionGuard] = None,
     ) -> None:
         self._tool_map: Dict[str, BaseTool] = {t.name: t for t in tools}
         self._loop_detector = DoomLoopDetector(max_repeats=max_loop_repeats)
         self._max_workers = max(1, max_workers)
+        self._max_tool_output_chars = max(0, max_tool_output_chars)
         self._permission_guard = permission_guard
 
     def reset_loop_guard(self) -> None:
@@ -187,6 +191,8 @@ class SafeToolDispatcher:
         try:
             raw = tool_obj.invoke(args)
             text = raw if isinstance(raw, str) else str(raw)
+            if self._max_tool_output_chars > 0 and len(text) > self._max_tool_output_chars:
+                text = truncate_output(text, max_length=self._max_tool_output_chars)
             return ToolMessage(content=text, tool_call_id=call_id, name=name)
         except Exception as exc:
             hint = self._format_schema_hint(tool_obj)

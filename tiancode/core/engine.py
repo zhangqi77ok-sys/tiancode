@@ -6,7 +6,7 @@ import signal
 import time
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Union
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import tools_condition
@@ -30,6 +30,21 @@ from tiancode.core.tool_dispatcher import SafeToolDispatcher
 from tiancode.domain.interfaces import SnapshotStore
 from tiancode.tools.execution import create_execution_tools
 from tiancode.tools.file_ops import create_file_tools
+
+
+def is_transient_llm_error(exc: Exception) -> bool:
+    """Return True only for transient network, gateway (502/503/504), timeout, or 429 errors."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if getattr(exc, "status_code", None) in (408, 429, 502, 503, 504):
+        return True
+    cls_name = type(exc).__name__.lower()
+    if any(k in cls_name for k in ("timeout", "ratelimit", "apiconnection", "remoteprotocol", "readerror")):
+        return True
+    msg = str(exc).lower()
+    return bool(re.search(r"\b(?:429|502|503|504)\b", msg)) or any(
+        k in msg for k in ("timed out", "connection reset", "connection aborted")
+    )
 
 
 class TianCodeEngine:
@@ -159,8 +174,17 @@ class TianCodeEngine:
         from tiancode.tools.subagent_ops import create_subagent_tools
         from tiancode.tools.web_ops import create_web_tools
 
+        raw_timeout = getattr(self.settings, "timeout_seconds", 15)
+        timeout_sec = raw_timeout if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) and raw_timeout > 0 else 15
+        verify_timeout = min(60, max(20, timeout_sec * 2))
+
         self.tools = [
-            *create_file_tools(self.snapshot_store, self.settings.work_dir, auto_heal=self.settings.auto_heal),
+            *create_file_tools(
+                self.snapshot_store,
+                self.settings.work_dir,
+                auto_heal=self.settings.auto_heal,
+                verify_timeout=verify_timeout,
+            ),
             *create_skill_tools(self.skill_loader),
             *create_git_tools(self.settings.work_dir),
             *create_execution_tools(self.settings.work_dir, self.settings.timeout_seconds),
@@ -222,7 +246,7 @@ class TianCodeEngine:
             base_url=self.settings.base_url,
             temperature=self.settings.temperature,
             timeout=llm_timeout,
-            max_retries=2,
+            max_retries=0,
             stream_usage=True,
         )
         self.subagent_runner.llm = self.llm
@@ -258,10 +282,7 @@ class TianCodeEngine:
             sys_msg = SystemMessage(content=static_prompt)
 
             invoke_messages: List[Any] = [sys_msg, *trimmed]
-            # Keep dynamic plan state at the tail so the SystemMessage prefix stays cache-stable across tool loops
-            if self.planner.active_plan and not self.planner.active_plan.is_finished:
-                plan_context = self.planner.format_worker_prompt_context(self.planner.active_plan)
-                invoke_messages.append(HumanMessage(content=f"[当前任务计划状态]\n{plan_context}"))
+            invoke_messages = self._attach_active_plan(invoke_messages)
 
             response = self.llm_with_tools.invoke(invoke_messages)
             if hasattr(self, "usage_tracker") and getattr(response, "usage_metadata", None):
@@ -339,19 +360,34 @@ class TianCodeEngine:
             self._persist_session_state(thread_id, config)
 
     @staticmethod
-    def _is_transient_stream_error(exc: Exception) -> bool:
-        """Return True only for transient network, gateway (502/503/504), timeout, or 429 errors."""
-        if isinstance(exc, (TimeoutError, ConnectionError)):
-            return True
-        if getattr(exc, "status_code", None) in (408, 429, 502, 503, 504):
-            return True
-        cls_name = type(exc).__name__.lower()
-        if any(k in cls_name for k in ("timeout", "ratelimit", "apiconnection", "remoteprotocol", "readerror")):
-            return True
-        msg = str(exc).lower()
-        return bool(re.search(r"\b(?:429|502|503|504)\b", msg)) or any(
-            k in msg for k in ("timed out", "connection reset", "connection aborted")
-        )
+    def _append_note_to_message(msg: Any, note: str) -> Any:
+        """Return a shallow copy of msg with note appended to its text content."""
+        content = getattr(msg, "content", "")
+        if isinstance(content, list):
+            updated_content: Any = [*content, {"type": "text", "text": f"\n\n{note}"}]
+        else:
+            prefix = f"{content}\n\n" if content else ""
+            updated_content = f"{prefix}{note}"
+        if hasattr(msg, "model_copy"):
+            return msg.model_copy(update={"content": updated_content})
+        return type(msg)(content=updated_content)
+
+    def _attach_active_plan(self, invoke_messages: List[Any]) -> List[Any]:
+        """Attach active TaskPlan state onto tail Tool/Human message without altering role alternation."""
+        if not (self.planner.active_plan and not self.planner.active_plan.is_finished):
+            return invoke_messages
+        plan_context = self.planner.format_worker_prompt_context(self.planner.active_plan)
+        note = f"[当前任务计划状态]\n{plan_context}"
+        if invoke_messages and isinstance(invoke_messages[-1], (ToolMessage, HumanMessage)):
+            return [*invoke_messages[:-1], self._append_note_to_message(invoke_messages[-1], note)]
+        for idx in range(len(invoke_messages) - 1, -1, -1):
+            if isinstance(invoke_messages[idx], HumanMessage):
+                updated = list(invoke_messages)
+                updated[idx] = self._append_note_to_message(updated[idx], note)
+                return updated
+        return [*invoke_messages, HumanMessage(content=note)]
+
+    _is_transient_stream_error = staticmethod(is_transient_llm_error)
 
     def _stream_graph_with_retry(
         self,

@@ -1,6 +1,7 @@
 """Subagent execution runner with strict read-only sandboxing and context firewalls."""
 
 import os
+import time
 from pathlib import Path
 from typing import Any, List, Optional
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -10,6 +11,8 @@ from tiancode.domain.models import SubagentReport
 from tiancode.tools.file_ops import IGNORED_DIR_NAMES, resolve_safe_path
 
 MAX_SUBAGENT_STEPS = 8
+DEFAULT_SUBAGENT_MAX_CONTEXT_CHARS = 32_000
+SUBAGENT_TRANSIENT_MAX_RETRIES = 2
 
 SUBAGENT_SYSTEM_PROMPT = """你是一个在独立沙箱中工作的只读型子智能体（TianCode Subagent: {role}）。
 你的唯一职责是：深度检索代码、排查日志、分析架构并提炼事实。
@@ -36,11 +39,13 @@ class SubagentRunner:
         *,
         usage_tracker: Optional[Any] = None,
         model_name: str = "",
+        max_context_chars: int = DEFAULT_SUBAGENT_MAX_CONTEXT_CHARS,
     ) -> None:
         self.work_dir = Path(work_dir).resolve()
         self.llm = llm_client
         self.usage_tracker = usage_tracker
         self.model_name = model_name
+        self.max_context_chars = max(4000, max_context_chars)
 
     def get_sandboxed_tools(self) -> List[BaseTool]:
         """Provide strictly read-only tools to prevent workspace mutation during research."""
@@ -94,9 +99,33 @@ class SubagentRunner:
         from tiancode.core.search import create_search_tools
         return [list_files, get_repo_map, *create_search_tools(self.work_dir, IGNORED_DIR_NAMES)]
 
+    def _prepare_messages_for_llm(self, messages: List[Any]) -> List[Any]:
+        """Compact non-system history when subagent tool observations exceed context budget."""
+        if len(messages) <= 2:
+            return messages
+        body = messages[1:]
+        total_chars = sum(len(str(getattr(m, "content", ""))) for m in body)
+        if total_chars <= self.max_context_chars:
+            return messages
+        from tiancode.core.state import prune_messages
+
+        pruned = prune_messages(body, max_retained=len(body), max_context_chars=self.max_context_chars)
+        return [messages[0], *pruned]
+
     def _invoke_tracked(self, runnable: Any, messages: List[Any]) -> Any:
-        """Invoke LLM runnable and forward usage_metadata to master TokenUsageTracker."""
-        ai_msg = runnable.invoke(messages)
+        """Invoke LLM runnable with transient retry and forward usage_metadata to master tracker."""
+        from tiancode.core.engine import is_transient_llm_error
+
+        bounded_messages = self._prepare_messages_for_llm(messages)
+        ai_msg = None
+        for attempt in range(SUBAGENT_TRANSIENT_MAX_RETRIES + 1):
+            try:
+                ai_msg = runnable.invoke(bounded_messages)
+                break
+            except Exception as exc:
+                if attempt >= SUBAGENT_TRANSIENT_MAX_RETRIES or not is_transient_llm_error(exc):
+                    raise
+                time.sleep(0.5 * (2 ** attempt))
         if self.usage_tracker and getattr(ai_msg, "usage_metadata", None):
             self.usage_tracker.record_turn(
                 model=self.model_name,
