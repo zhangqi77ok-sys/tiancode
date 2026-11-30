@@ -32,7 +32,10 @@ program `git://` contacts. `gpg.ssh.defaultKeyCommand` runs when an ssh
 signature has no signing key. `grep -O` and `interactive.diffFilter` are
 shells. A local `remote.<name>.uploadpack` / `receivepack` is a shell.
 A pipe whose program is not in the text (`sed e`, `.shell` with no command,
-`pic -U`) is unseen.
+`pic -U`) is unseen. `ext::` runs its command when the ext transport is
+allowed (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`).
+`url.*.insteadOf` can rewrite an ordinary URL into that command. On `push`,
+a matching `pushInsteadOf` wins.
 The caller checks each returned string with the same danger rules. This is
 not a language parser.
 """
@@ -1942,6 +1945,135 @@ def _repository_and_override(args: Sequence[str], sub: str) -> Tuple[str, str, O
     return token, "", override
 
 
+_EXT_COMMANDS = frozenset({"fetch", "pull", "push", "ls-remote", "clone"})
+_CLONE_VALUES = frozenset({
+    "--template", "--reference", "--reference-if-able", "--origin", "-o",
+    "--branch", "-b", "--upload-pack", "-u", "--depth", "--shallow-since",
+    "--shallow-exclude", "--separate-git-dir", "--config", "-c",
+    "--jobs", "-j", "--filter", "--server-option",
+})
+
+
+def _ext_command(
+    words: Sequence[str],
+    config: Dict[str, str],
+    assignments: Sequence[str],
+    parent_env: Dict[str, str],
+    default_remote: str,
+) -> str:
+    """The shell `ext::` runs on this machine, after insteadOf rewriting.
+
+    Without `protocol.ext.allow` / `protocol.allow` of `always` or `user`,
+    or `GIT_ALLOW_PROTOCOL` listing `ext`, git refuses the transport and the
+    command does not run. An empty `GIT_ALLOW_PROTOCOL` allows nothing, even
+    when config says `always`. `pushInsteadOf` is used only for `push`, and
+    only when its prefix matches; otherwise `insteadOf` still applies. The
+    longest matching prefix wins.
+    """
+    sub = _git_subcommand(words)
+    if sub not in _EXT_COMMANDS or not _ext_allowed(config, assignments, parent_env):
+        return ""
+    url = _transport_url(words, config, default_remote, sub)
+    if not url:
+        return ""
+    rewritten = _rewrite_instead_of(url, config, push=(sub == "push"))
+    if len(rewritten) < 5 or rewritten[:5].lower() != "ext::":
+        return ""
+    return rewritten[5:].strip()
+
+
+def _ext_allowed(
+    config: Dict[str, str],
+    assignments: Sequence[str],
+    parent_env: Dict[str, str],
+) -> bool:
+    raw = _env_override("GIT_ALLOW_PROTOCOL", assignments, parent_env)
+    if raw is not None:
+        allowed = {part.strip().lower() for part in raw.split(":") if part.strip()}
+        return "ext" in allowed
+    specific = config.get("protocol.ext.allow", "").strip().lower()
+    if specific in {"always", "user"}:
+        return True
+    if specific:
+        return False
+    return config.get("protocol.allow", "").strip().lower() in {"always", "user"}
+
+
+def _transport_url(
+    words: Sequence[str],
+    config: Dict[str, str],
+    default_remote: str,
+    sub: str,
+) -> str:
+    args = _git_args(words)
+    if sub == "clone":
+        positionals = _option_positionals(args, _CLONE_VALUES)
+        return positionals[0] if positionals else ""
+    values = {
+        "fetch": _FETCH_VALUES,
+        "pull": _PULL_VALUES,
+        "ls-remote": _LS_REMOTE_VALUES,
+        "push": _PUSH_VALUES,
+    }.get(sub, frozenset())
+    positionals = _option_positionals(args, values)
+    if positionals and positionals[0].lower().startswith("ext::"):
+        return positionals[0]
+    name, explicit, _override = _repository_and_override(args, sub)
+    if explicit:
+        return explicit
+    remote = name or default_remote or "origin"
+    return config.get(f"remote.{remote.lower()}.url", "").strip()
+
+
+def _option_positionals(args: Sequence[str], value_flags: frozenset) -> List[str]:
+    found: List[str] = []
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            found.extend(args[index + 1 :])
+            break
+        name, eq, _value = word.partition("=")
+        if word.startswith("-") and word != "-":
+            index += 2 if name in value_flags and not eq and index + 1 < len(args) else 1
+            continue
+        found.append(word)
+        index += 1
+    return found
+
+
+def _rewrite_instead_of(url: str, config: Dict[str, str], *, push: bool) -> str:
+    text = url.strip()
+    if not text:
+        return ""
+
+    def pairs(kind: str) -> List[Tuple[str, str]]:
+        suffix = "." + kind
+        found: List[Tuple[str, str]] = []
+        for key, value in config.items():
+            if not key.startswith("url.") or not key.endswith(suffix):
+                continue
+            base = key[len("url.") : -len(suffix)]
+            prefix = value.strip()
+            if base and prefix:
+                found.append((prefix, base))
+        return found
+
+    matched = []
+    if push:
+        matched = [
+            item for item in pairs("pushinsteadof") if text.lower().startswith(item[0].lower())
+        ]
+    if not matched:
+        matched = [
+            item for item in pairs("insteadof") if text.lower().startswith(item[0].lower())
+        ]
+    if not matched:
+        return text
+    prefix, base = max(matched, key=lambda item: len(item[0]))
+    return base + text[len(prefix) :]
+
+
 def _explicit_repository(token: str) -> bool:
     text = token.strip()
     if not text:
@@ -2046,6 +2178,9 @@ def _triggered_git_commands(
             body = alias.lstrip()[1:].strip()
             if body:
                 found.append(body)
+    ext = _ext_command(words, config, assignments, parent_env, default_remote)
+    if ext:
+        found.append(ext)
     return found
 
 

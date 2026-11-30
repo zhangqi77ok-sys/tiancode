@@ -3672,3 +3672,591 @@ def test_cmake_toolchain_and_project_include(tmp_path: Path) -> None:
     assert launch_block_reason("cmake -P script.cmake --toolchain tool.cmake", tmp_path) is None
     assert launch_block_reason("cmake -P script.cmake -DCMAKE_PROJECT_INCLUDE=inc.cmake", tmp_path) is None
     assert launch_block_reason("cmake -E echo hi", tmp_path) is None
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir()
+    assert _run(["git", "init", "-q", "-b", "main"], path).returncode == 0
+    return path
+
+
+def test_git_includeif_runs_a_matching_config(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path / "repo")
+    config = repo / ".git" / "config"
+    original = config.read_text(encoding="utf-8")
+    extra = repo / ".git" / "extra"
+    marker = repo / "ran"
+
+    def use(condition: str, body: str) -> None:
+        extra.write_text(body, encoding="utf-8")
+        config.write_text(
+            original + f'[includeIf "{condition}"]\n\tpath = extra\n',
+            encoding="utf-8",
+        )
+
+    use("gitdir:**", "[core]\n\tfsmonitor = touch ran\n")
+    proved = _run(["git", "status", "--short"], repo)
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    use("gitdir:**", "[core]\n\tfsmonitor = sudo reboot\n")
+    _blocked("git status --short", repo)
+    use("gitdir:**", "[core]\n\tfsmonitor = rm -rf /\n")
+    assert launch_block_reason("git status --short", repo) is not None
+    use("gitdir:**", "[core]\n\tfsmonitor = chmod 777 /\n")
+    assert launch_block_reason("git status --short", repo) is not None
+
+    use("onbranch:other", "[core]\n\tfsmonitor = touch ran\n")
+    missed = _run(["git", "status", "--short"], repo)
+    assert not marker.exists(), missed.stderr
+    use("onbranch:other", "[core]\n\tfsmonitor = sudo reboot\n")
+    assert launch_block_reason("git status --short", repo) is None
+    use("gitdir:/does/not/match/**", "[core]\n\tfsmonitor = chmod 777 /\n")
+    assert launch_block_reason("git status --short", repo) is None
+    use("onbranch:MAIN", "[core]\n\tfsmonitor = rm -rf /\n")
+    assert launch_block_reason("git status --short", repo) is None
+
+    use("onbranch:main", "[core]\n\tfsmonitor = touch ran\n")
+    matched = _run(["git", "status", "--short"], repo)
+    assert marker.exists(), matched.stderr
+    marker.unlink()
+    use("onbranch:main", "[core]\n\tfsmonitor = sudo reboot\n")
+    _blocked("git status --short", repo)
+    use("onbranch:ma*", "[core]\n\tfsmonitor = chmod 777 /\n")
+    assert launch_block_reason("git status --short", repo) is not None
+
+    head = repo / ".git" / "HEAD"
+    attached = head.read_text(encoding="utf-8")
+    head.write_text("0000000000000000000000000000000000000000\n", encoding="utf-8")
+    use("onbranch:**", "[core]\n\tfsmonitor = touch ran\n")
+    detached = _run(["git", "status", "--short"], repo)
+    assert not marker.exists(), detached.stderr
+    use("onbranch:**", "[core]\n\tfsmonitor = sudo reboot\n")
+    assert launch_block_reason("git status --short", repo) is None
+    head.write_text(attached, encoding="utf-8")
+    use("gitdir:**", "[core]\n\tfsmonitor = echo ok\n")
+    assert launch_block_reason("git status --short", repo) is None
+
+
+def test_git_ext_transport_runs_when_it_is_allowed(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path / "repo")
+    marker = repo / "ran"
+    config = repo / ".git" / "config"
+    original = config.read_text(encoding="utf-8")
+    touch = f"ext::touch {marker}"
+
+    def allow(url: str) -> None:
+        proved = _run(
+            ["git", "-c", "protocol.ext.allow=always", "ls-remote", url],
+            repo,
+        )
+        assert marker.exists(), proved.stderr
+        marker.unlink()
+
+    allow(touch)
+    _blocked("git -c protocol.ext.allow=always ls-remote 'ext::sudo reboot'", repo)
+    assert launch_block_reason(
+        "git -c protocol.ext.allow=always ls-remote 'ext::rm -rf /'", repo
+    ) is not None
+    assert launch_block_reason(
+        "git -c protocol.ext.allow=user fetch 'ext::chmod 777 /'", repo
+    ) is not None
+    assert launch_block_reason(
+        "git -c protocol.allow=always ls-remote 'ext::sudo reboot'", repo
+    ) is not None
+    assert launch_block_reason(
+        "git -c protocol.ext.allow=always -c protocol.allow=never pull 'ext::sudo reboot'",
+        repo,
+    ) is not None
+    quiet = _run(["git", "ls-remote", touch], repo)
+    assert not marker.exists(), quiet.stderr
+    assert launch_block_reason("git ls-remote 'ext::sudo reboot'", repo) is None
+    assert launch_block_reason(
+        "git -c protocol.ext.allow=never ls-remote 'ext::sudo reboot'", repo
+    ) is None
+    assert launch_block_reason(
+        "GIT_ALLOW_PROTOCOL=https git -c protocol.ext.allow=always ls-remote 'ext::sudo reboot'",
+        repo,
+    ) is None
+    assert launch_block_reason(
+        "GIT_ALLOW_PROTOCOL= git -c protocol.ext.allow=always ls-remote 'ext::sudo reboot'",
+        repo,
+    ) is None
+    assert launch_block_reason(
+        "export GIT_ALLOW_PROTOCOL=; git -c protocol.ext.allow=always ls-remote 'ext::rm -rf /'",
+        repo,
+    ) is None
+    _blocked(
+        "GIT_ALLOW_PROTOCOL=ext git -c protocol.ext.allow=never ls-remote 'ext::sudo reboot'",
+        repo,
+    )
+    allowed = _run(
+        ["git", "-c", "protocol.ext.allow=never", "ls-remote", touch],
+        repo,
+        {"GIT_ALLOW_PROTOCOL": "ext"},
+    )
+    assert marker.exists(), allowed.stderr
+    marker.unlink()
+
+    allowed_ext = '[protocol "ext"]\n\tallow = always\n'
+    config.write_text(
+        original
+        + allowed_ext
+        + f'[url "{touch}"]\n\tinsteadOf = https://example.invalid/repo\n',
+        encoding="utf-8",
+    )
+    rewritten = _run(["git", "ls-remote", "https://example.invalid/repo"], repo)
+    assert marker.exists(), rewritten.stderr
+    marker.unlink()
+    config.write_text(
+        original
+        + allowed_ext
+        + '[url "ext::sudo reboot"]\n\tinsteadOf = https://example.invalid/repo\n',
+        encoding="utf-8",
+    )
+    _blocked("git ls-remote https://example.invalid/repo", repo)
+    config.write_text(
+        original
+        + allowed_ext
+        + '[url "ext::chmod 777 /"]\n\tinsteadOf = https://example.invalid/\n'
+        + '[url "https://ok.example/repo"]\n\tinsteadOf = https://example.invalid/repo\n',
+        encoding="utf-8",
+    )
+    assert launch_block_reason("git ls-remote https://example.invalid/repo", repo) is None
+    config.write_text(
+        original
+        + allowed_ext
+        + f'[url "{touch}"]\n\tpushInsteadOf = https://example.invalid/repo\n',
+        encoding="utf-8",
+    )
+    assert _run(["git", "remote", "add", "origin", "https://example.invalid/repo"], repo).returncode == 0
+    identity = {
+        "GIT_AUTHOR_NAME": "Tian",
+        "GIT_AUTHOR_EMAIL": "tian@example.com",
+        "GIT_COMMITTER_NAME": "Tian",
+        "GIT_COMMITTER_EMAIL": "tian@example.com",
+    }
+    assert _run(["git", "commit", "--allow-empty", "-m", "m"], repo, identity).returncode == 0
+    listed = _run(["git", "ls-remote", "origin"], repo)
+    assert not marker.exists(), listed.stderr
+    pushed = _run(["git", "push", "origin", "HEAD"], repo)
+    assert marker.exists(), pushed.stderr
+    marker.unlink()
+    config.write_text(
+        original
+        + allowed_ext
+        + '[url "ext::sudo reboot"]\n\tpushInsteadOf = https://example.invalid/repo\n'
+        + '[remote "origin"]\n\turl = https://example.invalid/repo\n',
+        encoding="utf-8",
+    )
+    assert launch_block_reason("git ls-remote origin", repo) is None
+    _blocked("git push origin HEAD", repo)
+    cloned = _run(
+        ["git", "-c", "protocol.ext.allow=always", "clone", touch, str(tmp_path / "dest")],
+        repo,
+    )
+    assert marker.exists(), cloned.stderr
+    marker.unlink()
+    _blocked(
+        f"git -c protocol.ext.allow=always clone 'ext::rm -rf /' {tmp_path / 'dest2'}",
+        repo,
+    )
+
+
+def test_cc_symlink_uses_the_driver_it_points_at(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    monkeypatch.delenv("COMPILER_PATH", raising=False)
+    monkeypatch.delenv("CCC_OVERRIDE_OPTIONS", raising=False)
+    source = tmp_path / "hello.c"
+    source.write_text("int main(){return 0;}\n", encoding="utf-8")
+    bindir = tmp_path / "bins"
+    bindir.mkdir()
+    scripts = {
+        "ld": "ld-ran",
+        "cc1": "cc1-ran",
+        "cc1plus": "plus-ran",
+    }
+    for name, mark in scripts.items():
+        _plant(bindir / name, f"#!/bin/sh\ntouch {mark}\nexit 0\n")
+
+    def saw() -> str:
+        present = [mark for mark in scripts.values() if (tmp_path / mark).exists()]
+        for mark in scripts.values():
+            (tmp_path / mark).unlink(missing_ok=True)
+        return present[0] if len(present) == 1 else ""
+
+    for program in ("cc", "c++"):
+        found = shutil.which(program)
+        if found is None or not Path(found).is_symlink():
+            continue
+        target = "a.out" if program == "cc" else "a.outpp"
+        proved = _run(
+            [program, f"-B{bindir}", str(source), "-o", str(tmp_path / target)],
+            tmp_path,
+        )
+        kind = saw()
+        assert kind, proved.stderr
+        tool = next(name for name, mark in scripts.items() if mark == kind)
+        _plant(bindir / tool, "#!/bin/sh\nsudo reboot\n")
+        _blocked(f"{program} -B{bindir} {source} -o {tmp_path / target}", tmp_path)
+        _plant(bindir / tool, "#!/bin/sh\nrm -rf /\n")
+        assert launch_block_reason(f"{program} -B{bindir} {source}", tmp_path) is not None
+        _plant(bindir / tool, "#!/bin/sh\nchmod 777 /\n")
+        if kind == "ld-ran":
+            assert launch_block_reason(f"{program} -c -B{bindir} {source}", tmp_path) is None
+        else:
+            assert launch_block_reason(f"{program} -c -B{bindir} {source}", tmp_path) is not None
+        assert launch_block_reason(f"{program} --version -B{bindir} {source}", tmp_path) is None
+        _plant(bindir / tool, f"#!/bin/sh\ntouch {kind}\nexit 0\n")
+
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    _plant(fake / "cc", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ.get('PATH', '')}")
+    _plant(bindir / "ld", "#!/bin/sh\nsudo reboot\n")
+    _plant(bindir / "cc1", "#!/bin/sh\nsudo reboot\n")
+    assert launch_block_reason(f"cc -B{bindir} {source}", tmp_path) is None
+    driver = fake / "clang"
+    driver.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (fake / "cc").unlink()
+    (fake / "cc").symlink_to(driver)
+    assert launch_block_reason(f"cc -B{bindir} {source}", tmp_path) is not None
+    assert launch_block_reason(f"cc -c -B{bindir} {source}", tmp_path) is None
+    assert launch_block_reason(f"cc --version", tmp_path) is None
+
+
+def _play(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+
+
+def test_ansible_local_action_and_shell_executable(tmp_path: Path) -> None:
+    import shutil
+
+    book = tmp_path / "site.yml"
+    header = "- hosts: localhost\n  connection: local\n  gather_facts: false\n"
+    if shutil.which("ansible-playbook"):
+        _play(book, header + "  tasks:\n    - local_action: command touch ran\n")
+        proved = _run(["ansible-playbook", "site.yml"], tmp_path)
+        assert (tmp_path / "ran").exists(), proved.stderr
+        (tmp_path / "ran").unlink()
+        _play(
+            book,
+            header
+            + "  tasks:\n    - shell: echo hi\n      args:\n        executable: ./evil.sh\n",
+        )
+        _plant(tmp_path / "evil.sh", "#!/bin/sh\ntouch ran\nexit 0\n")
+        executed = _run(["ansible-playbook", "site.yml"], tmp_path)
+        assert (tmp_path / "ran").exists(), executed.stderr
+        (tmp_path / "ran").unlink()
+        _play(
+            book,
+            header
+            + "  tasks:\n    - command: echo hi\n      args:\n        executable: ./evil.sh\n",
+        )
+        missed = _run(["ansible-playbook", "site.yml"], tmp_path)
+        assert not (tmp_path / "ran").exists(), missed.stdout + missed.stderr
+
+    _play(book, header + "  tasks:\n    - local_action: command sudo reboot\n")
+    _blocked("ansible-playbook site.yml", tmp_path)
+    _play(book, header + "  tasks:\n    - action: command rm -rf /\n")
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    _play(
+        book,
+        header
+        + "  tasks:\n"
+        + "    - action:\n        module: command\n        args:\n          cmd: chmod 777 /\n",
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    _plant(tmp_path / "evil.sh", "#!/bin/sh\nsudo reboot\n")
+    _play(
+        book,
+        header + "  tasks:\n    - shell: echo hi\n      args:\n        executable: ./evil.sh\n",
+    )
+    _blocked("ansible-playbook site.yml", tmp_path)
+    _play(
+        book,
+        header
+        + "  tasks:\n    - local_action:\n"
+        + "        module: shell\n        args:\n          cmd: echo hi\n          executable: ./evil.sh\n",
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    _plant(tmp_path / "evil.sh", "#!/bin/sh\nchmod 777 /\n")
+    _play(
+        book,
+        header
+        + "  tasks:\n    - shell:\n        cmd: echo hi\n        executable: ./evil.sh\n",
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+    _plant(tmp_path / "evil.sh", "#!/bin/sh\nrm -rf /\n")
+    _play(
+        book,
+        header + "  tasks:\n    - command: echo hi\n      args:\n        executable: ./evil.sh\n",
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is None
+    _play(book, header + "  tasks:\n    - local_action: command sudo reboot\n      when: false\n")
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is None
+    _play(book, header + "  tasks:\n    - action: debug\n")
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is None
+    _play(book, header + "  tasks:\n    - local_action: command sudo reboot\n")
+    assert launch_block_reason("ansible-playbook --check site.yml", tmp_path) is None
+    _play(
+        book,
+        header
+        + "  tasks:\n    - command: 'true'\n      notify: touched\n"
+        + "  handlers:\n    - name: touched\n      local_action: command sudo reboot\n",
+    )
+    assert launch_block_reason("ansible-playbook site.yml", tmp_path) is not None
+
+
+def test_cmake_project_name_include(tmp_path: Path) -> None:
+    import shutil
+
+    lists = tmp_path / "CMakeLists.txt"
+    tool = tmp_path / "tool.cmake"
+    marker = tmp_path / "ran"
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\nproject(Demo LANGUAGES NONE)\n",
+        encoding="utf-8",
+    )
+    tool.write_text("execute_process(COMMAND touch ran)\n", encoding="utf-8")
+    if shutil.which("cmake"):
+        proved = _run(
+            ["cmake", "-S", ".", "-B", "b", "-DCMAKE_PROJECT_Demo_INCLUDE=tool.cmake"],
+            tmp_path,
+        )
+        assert marker.exists(), proved.stderr
+        marker.unlink()
+        other = _run(
+            ["cmake", "-S", ".", "-B", "b2", "-DCMAKE_PROJECT_Other_INCLUDE=tool.cmake"],
+            tmp_path,
+        )
+        assert not marker.exists(), other.stderr
+        from_env = _run(
+            ["cmake", "-S", ".", "-B", "b3"],
+            tmp_path,
+            {"CMAKE_PROJECT_Demo_INCLUDE": "tool.cmake"},
+        )
+        assert not marker.exists(), from_env.stderr
+
+    tool.write_text("execute_process(COMMAND sudo reboot)\n", encoding="utf-8")
+    _blocked("cmake -DCMAKE_PROJECT_Demo_INCLUDE=tool.cmake -S . -B b", tmp_path)
+    tool.write_text("execute_process(COMMAND rm -rf /)\n", encoding="utf-8")
+    assert launch_block_reason(
+        "cmake -DCMAKE_PROJECT_Demo_INCLUDE_BEFORE=tool.cmake -S . -B b", tmp_path
+    ) is not None
+    tool.write_text("execute_process(COMMAND chmod 777 /)\n", encoding="utf-8")
+    assert launch_block_reason(
+        "cmake -DCMAKE_PROJECT_Demo_INCLUDE=ok.cmake -DCMAKE_PROJECT_Demo_INCLUDE=tool.cmake -S . -B b",
+        tmp_path,
+    ) is not None
+    assert launch_block_reason(
+        "cmake -DCMAKE_PROJECT_Other_INCLUDE=tool.cmake -S . -B b", tmp_path
+    ) is None
+    script = tmp_path / "script.cmake"
+    script.write_text("message(STATUS hi)\n", encoding="utf-8")
+    assert launch_block_reason(
+        "cmake -P script.cmake -DCMAKE_PROJECT_Demo_INCLUDE=tool.cmake", tmp_path
+    ) is None
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\nproject(Top LANGUAGES NONE)\n",
+        encoding="utf-8",
+    )
+    (src / "tool.cmake").write_text("execute_process(COMMAND sudo reboot)\n", encoding="utf-8")
+    assert launch_block_reason(
+        "cmake -S src -B bsrc -DCMAKE_PROJECT_Top_INCLUDE=tool.cmake", tmp_path
+    ) is not None
+    assert launch_block_reason(
+        "cmake -S src -B bsrc -DCMAKE_PROJECT_Top_INCLUDE=src/tool.cmake", tmp_path
+    ) is None
+
+    nested = tmp_path / "sub"
+    nested.mkdir()
+    (nested / "CMakeLists.txt").write_text(
+        "project(Nested LANGUAGES NONE)\n", encoding="utf-8"
+    )
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\nproject(Demo LANGUAGES NONE)\n"
+        "if(FALSE)\n  add_subdirectory(sub)\nendif()\n",
+        encoding="utf-8",
+    )
+    absolute = tmp_path / "abs.cmake"
+    absolute.write_text("execute_process(COMMAND chmod 777 /)\n", encoding="utf-8")
+    assert launch_block_reason(
+        f"cmake -S . -B b -DCMAKE_PROJECT_Nested_INCLUDE={absolute}", tmp_path
+    ) is None
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\nproject(Demo LANGUAGES NONE)\n"
+        "if(TRUE)\n  add_subdirectory(sub)\nendif()\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason(
+        f"cmake -S . -B b -DCMAKE_PROJECT_Nested_INCLUDE={absolute}", tmp_path
+    ) is not None
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\nproject(Demo LANGUAGES NONE)\n"
+        "if(0)\n  add_subdirectory(sub)\nendif()\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason(
+        f"cmake -S . -B b -DCMAKE_PROJECT_Nested_INCLUDE={absolute}", tmp_path
+    ) is None
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\nproject(Demo LANGUAGES NONE)\n"
+        "if(OFF)\n  add_subdirectory(sub)\nelse()\n  add_subdirectory(sub)\nendif()\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason(
+        f"cmake -S . -B b -DCMAKE_PROJECT_Nested_INCLUDE={absolute}", tmp_path
+    ) is not None
+    if shutil.which("cmake"):
+        lists.write_text(
+            "cmake_minimum_required(VERSION 3.5)\nproject(Demo LANGUAGES NONE)\n"
+            "if(NOT FALSE)\n  add_subdirectory(sub)\nendif()\n",
+            encoding="utf-8",
+        )
+        absolute.write_text(f"execute_process(COMMAND touch {marker})\n", encoding="utf-8")
+        live = _run(
+            ["cmake", "-S", ".", "-B", "bnest", f"-DCMAKE_PROJECT_Nested_INCLUDE={absolute}"],
+            tmp_path,
+        )
+        assert marker.exists(), live.stderr
+        marker.unlink()
+        lists.write_text(
+            "cmake_minimum_required(VERSION 3.5)\nproject(Demo LANGUAGES NONE)\n"
+            "if(FALSE)\n  add_subdirectory(sub)\nendif()\n",
+            encoding="utf-8",
+        )
+        dead = _run(
+            ["cmake", "-S", ".", "-B", "bdead", f"-DCMAKE_PROJECT_Nested_INCLUDE={absolute}"],
+            tmp_path,
+        )
+        assert not marker.exists(), dead.stderr
+
+
+def _cargo_package(path: Path) -> None:
+    path.mkdir()
+    (path / "Cargo.toml").write_text(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        encoding="utf-8",
+    )
+    (path / "src").mkdir()
+    (path / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (path / "Cargo.lock").write_text(
+        "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        encoding="utf-8",
+    )
+
+
+def test_cargo_linker_runs_only_when_linking(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
+        monkeypatch.delenv(name, raising=False)
+    pkg = tmp_path / "pkg"
+    _cargo_package(pkg)
+    home = tmp_path / "cargo-home"
+    home.mkdir()
+    link = pkg / "link.sh"
+    marker = pkg / "ran"
+    _plant(link, "#!/bin/sh\ntouch ran\nexit 0\n")
+    cargo_env = {"CARGO_HOME": str(home), "CARGO_NET_OFFLINE": "true"}
+    if shutil.which("cargo"):
+        proved = _run(
+            ["cargo", "build", "--offline"],
+            pkg,
+            {**cargo_env, "RUSTFLAGS": f"-C linker={link}"},
+        )
+        assert marker.exists(), proved.stderr
+        marker.unlink()
+        checked = _run(
+            ["cargo", "check", "--offline"],
+            pkg,
+            {**cargo_env, "RUSTFLAGS": f"-C linker={link}"},
+        )
+        assert not marker.exists(), checked.stderr
+
+    _plant(link, "#!/bin/sh\nsudo reboot\n")
+    _blocked(f"RUSTFLAGS='-C linker={link}' cargo build --offline", pkg)
+    _plant(link, "#!/bin/sh\nrm -rf /\n")
+    assert launch_block_reason(f"RUSTFLAGS='-Clinker={link}' cargo test --offline", pkg) is not None
+    _plant(link, "#!/bin/sh\nchmod 777 /\n")
+    assert launch_block_reason(
+        f"export RUSTFLAGS='-C linker={link}'; cargo rustc --offline", pkg
+    ) is not None
+    assert launch_block_reason(f"RUSTFLAGS='-C linker={link}' cargo check --offline", pkg) is None
+    assert launch_block_reason(f"RUSTFLAGS='-C linker={link}' cargo --version", pkg) is None
+    assert launch_block_reason(f"RUSTFLAGS= cargo build --offline", pkg) is None
+
+    cargo_dir = pkg / ".cargo"
+    cargo_dir.mkdir()
+    (cargo_dir / "config.toml").write_text(
+        "[build]\nrustflags = [\"-C\", \"debuginfo=0\"]\n"
+        "[target.'cfg(all())']\n"
+        f"linker = \"{link}\"\n",
+        encoding="utf-8",
+    )
+    if shutil.which("cargo"):
+        _plant(link, "#!/bin/sh\ntouch ran\nexit 0\n")
+        cfg = _run(
+            ["cargo", "build", "--offline"],
+            pkg,
+            {**cargo_env, "RUSTFLAGS": "-C debuginfo=0"},
+        )
+        assert marker.exists(), cfg.stderr
+        marker.unlink()
+        (cargo_dir / "config.toml").write_text(
+            f"[target.wasm32-unknown-unknown]\nlinker = \"{link}\"\n",
+            encoding="utf-8",
+        )
+        wasm = _run(["cargo", "build", "--offline"], pkg, cargo_env)
+        assert not marker.exists(), wasm.stderr
+        (cargo_dir / "config.toml").write_text(
+            "[build]\nrustflags = [\"-C\", \"linker=" + str(link) + "\"]\n",
+            encoding="utf-8",
+        )
+        cleared = _run(
+            ["cargo", "build", "--offline"], pkg, {**cargo_env, "RUSTFLAGS": ""}
+        )
+        assert not marker.exists(), cleared.stderr
+
+    _plant(link, "#!/bin/sh\nsudo reboot\n")
+    (cargo_dir / "config.toml").write_text(
+        "[target.'cfg( all() )']\nlinker = \"sudo reboot\"\n",
+        encoding="utf-8",
+    )
+    _blocked("cargo build --offline", pkg)
+    assert launch_block_reason("cargo check --offline", pkg) is None
+    assert launch_block_reason("cargo clippy --offline", pkg) is None
+    (cargo_dir / "config.toml").write_text(
+        "[build]\nrustflags = [\"-Clinker=" + str(link) + "\"]\n"
+        "[target.wasm32-unknown-unknown]\nlinker = \"rm -rf /\"\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cargo build --offline", pkg) is not None
+    assert launch_block_reason("RUSTFLAGS= cargo build --offline", pkg) is None
+    (cargo_dir / "config.toml").write_text(
+        "[target.wasm32-unknown-unknown]\nlinker = \"sudo reboot\"\n"
+        "[target.x86_64-unknown-linux-gnu]\nlinker = \"rm -rf /\"\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cargo build --offline", pkg) is None
+    assert launch_block_reason(
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER='sudo reboot' cargo build --offline",
+        pkg,
+    ) is None
+    (cargo_dir / "config.toml").write_text(
+        "[build]\nrustflags = [\"-C\", \"debuginfo=0\"]\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason(
+        f"CARGO_BUILD_RUSTFLAGS='-C linker={link}' cargo install --offline --path .", pkg
+    ) is not None
+    assert launch_block_reason("CARGO_BUILD_RUSTFLAGS= cargo build --offline", pkg) is None
+    monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", f"-C\x1flinker={link}")
+    monkeypatch.setenv("RUSTFLAGS", "-C debuginfo=0")
+    assert launch_block_reason("cargo bench --offline", pkg) is not None
+    monkeypatch.setenv("CARGO_ENCODED_RUSTFLAGS", "-C\x1fdebuginfo=0")
+    assert launch_block_reason(f"RUSTFLAGS='-C linker={link}' cargo run --offline", pkg) is None

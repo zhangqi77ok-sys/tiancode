@@ -9,8 +9,12 @@ toolchain or project include), a Cargo `rustc-wrapper` or `runner`
 `CTestTestfile.cmake` `add_test`, an ssh config `Match exec` or
 `ProxyCommand`, a `gcc`/`g++`/`clang` program selected by `-B`,
 `COMPILER_PATH`, `@file`, `CCC_OVERRIDE_OPTIONS`, `clang --config`,
-`-fuse-ld=`, or `--ld-path=`, an npm/pnpm/yarn `script-shell`, and an Ansible
-playbook task or executable inventory script. A symlink is not followed.
+`-fuse-ld=`, or `--ld-path=` (and `cc` / `c++` when that name is a symlink
+to one of those drivers), an npm/pnpm/yarn `script-shell`, an Ansible
+playbook task (`command` / `shell` / `raw` / `script`, including
+`local_action` and `action`) or executable inventory script, a CMake
+`CMAKE_PROJECT_<NAME>_INCLUDE` file, and a Cargo linker from `RUSTFLAGS`,
+`build.rustflags`, or `target.'cfg(all())'`. A symlink is not followed.
 This is not a language parser, and it does not start the tool to ask it.
 """
 
@@ -48,6 +52,9 @@ _CARGO_WRAPPER = frozenset({
     "build", "check", "test", "run", "bench", "install", "rustc", "clippy", "fix", "doc",
 })
 _CARGO_RUNNER = frozenset({"run", "test", "bench"})
+# These subcommands link. `check`, `clippy`, `doc`, and `fix` do not, so a
+# configured linker must not be refused for them.
+_CARGO_LINK = frozenset({"build", "test", "run", "bench", "install", "rustc"})
 _CARGO_VALUES = frozenset({
     "--config", "--manifest-path", "--target-dir", "--color", "-Z", "--message-format",
     "--target", "--features", "--profile", "-j", "--jobs", "--out-dir", "--artifact-dir",
@@ -60,7 +67,8 @@ _EXPORTED_ENV = frozenset({
     "GIT_ASKPASS", "PERL5DB", "PERL5OPT", "PYTHONPATH",
     "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "GOFLAGS", "GOENV",
     "COMPILER_PATH", "CCC_OVERRIDE_OPTIONS", "npm_config_script_shell",
-    "ANSIBLE_INVENTORY", "ANSIBLE_CONFIG",
+    "ANSIBLE_INVENTORY", "ANSIBLE_CONFIG", "GIT_ALLOW_PROTOCOL",
+    "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
 })
 _WRAPPER_VALUE = re.compile(
     r"build\.rustc-wrapper\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|(\S+))",
@@ -152,7 +160,7 @@ def _reason_for(
         return _cmake_reason(words, cwd, root)
     if program == "cargo":
         return _cargo_reason(words, cwd, root, assignments, parent)
-    kind = _compiler_kind(program)
+    kind = _resolved_compiler_kind(program, parent)
     if kind:
         return _compiler_launch_reason(kind, words, assignments, cwd, root, parent)
     if program == "perl":
@@ -816,7 +824,7 @@ def _git_file_config(cwd: Path) -> Tuple[Dict[str, str], List[str], Optional[str
     path = git_dir / "config"
     if not path.exists() and not path.is_symlink():
         return {}, [], None
-    return _load_git_config(path, depth=0, seen=set())
+    return _load_git_config(path, depth=0, seen=set(), git_dir=git_dir)
 
 
 def _git_dir(cwd: Path) -> Tuple[Optional[Path], Optional[str]]:
@@ -843,7 +851,11 @@ def _git_dir(cwd: Path) -> Tuple[Optional[Path], Optional[str]]:
 
 
 def _load_git_config(
-    path: Path, *, depth: int, seen: set
+    path: Path,
+    *,
+    depth: int,
+    seen: set,
+    git_dir: Optional[Path] = None,
 ) -> Tuple[Dict[str, str], List[str], Optional[str]]:
     key = str(path)
     if key in seen or depth > 4 or len(seen) >= _MAX_INCLUDES:
@@ -856,15 +868,21 @@ def _load_git_config(
     if text is None:
         return {}, [], None
     seen.add(key)
-    config, includes, helpers = _parse_git_config(text)
+    config, includes, helpers, conditional = _parse_git_config(text)
     base = path.parent
+    branch = _checked_out_branch(git_dir) if git_dir is not None else None
+    for condition, raw in conditional:
+        if git_dir is not None and _includeif_matches(condition, git_dir, branch, base):
+            includes.append(raw)
     for raw in includes:
         target = Path(os.path.expanduser(raw))
         if not target.is_absolute():
             target = base / target
         if not target.exists() and not target.is_symlink():
             continue
-        nested, nested_helpers, nested_error = _load_git_config(target, depth=depth + 1, seen=seen)
+        nested, nested_helpers, nested_error = _load_git_config(
+            target, depth=depth + 1, seen=seen, git_dir=git_dir
+        )
         if nested_error:
             return config, helpers, nested_error
         merged = dict(nested)
@@ -874,11 +892,15 @@ def _load_git_config(
     return config, helpers, None
 
 
-def _parse_git_config(text: str) -> Tuple[Dict[str, str], List[str], List[str]]:
+def _parse_git_config(
+    text: str,
+) -> Tuple[Dict[str, str], List[str], List[str], List[Tuple[str, str]]]:
     config: Dict[str, str] = {}
     includes: List[str] = []
     helpers: List[str] = []
+    conditional: List[Tuple[str, str]] = []
     section = ""
+    include_condition = ""
     for line in _logical_lines(text):
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or stripped.startswith(";"):
@@ -887,18 +909,24 @@ def _parse_git_config(text: str) -> Tuple[Dict[str, str], List[str], List[str]]:
         if header:
             name = header.group(1).lower()
             sub = header.group(2)
-            section = f"{name}.{sub.lower()}" if sub else name
+            if name == "includeif":
+                section = "includeif"
+                include_condition = sub or ""
+            else:
+                section = f"{name}.{sub.lower()}" if sub else name
+                include_condition = ""
             continue
         if "=" not in stripped or not section:
             continue
         key, raw_value = stripped.split("=", 1)
         key = key.strip().lower()
         value = _git_value(raw_value)
+        if section == "includeif" and key == "path":
+            conditional.append((include_condition, value))
+            continue
         full = f"{section}.{key}"
         if section == "include" and key == "path":
             includes.append(value)
-            continue
-        if section.startswith("includeif"):
             continue
         if full == "credential.helper":
             # An empty value clears helpers already seen in this file.
@@ -908,7 +936,7 @@ def _parse_git_config(text: str) -> Tuple[Dict[str, str], List[str], List[str]]:
             else:
                 helpers.append(value)
         config[full] = value
-    return config, includes, helpers
+    return config, includes, helpers, conditional
 
 
 def _logical_lines(text: str) -> List[str]:
@@ -939,6 +967,109 @@ def _git_value(raw: str) -> str:
         if at >= 0:
             text = text[:at]
     return text.strip()
+
+
+def _checked_out_branch(git_dir: Path) -> Optional[str]:
+    """Branch name from `HEAD`, or None when detached or unreadable.
+
+    `onbranch:` does not match a detached HEAD, including `onbranch:**`.
+    """
+    text, error = _read_trusted(git_dir / "HEAD")
+    if error or not text:
+        return None
+    line = text.splitlines()[0].strip() if text.splitlines() else ""
+    prefix = "ref: refs/heads/"
+    if line.startswith(prefix) and line[len(prefix) :].strip():
+        return line[len(prefix) :].strip()
+    return None
+
+
+def _includeif_matches(
+    condition: str, git_dir: Path, branch: Optional[str], config_dir: Path
+) -> bool:
+    """True when this includeIf condition matches the way git 2.43 did.
+
+    `gitdir:**`, `gitdir:.git`, `gitdir:<absolute>`, and `onbranch:main`
+    matched. `gitdir:<dir>/` and `gitdir:<dir>/**` did not match the directory
+    itself. `onbranch:` did not match a detached HEAD. `hasconfig:` is not
+    evaluated here.
+    """
+    text = condition.strip()
+    lowered = text.lower()
+    if lowered.startswith("gitdir/i:"):
+        return _gitdir_pattern_matches(text.split(":", 1)[1], git_dir, config_dir, fold=True)
+    if lowered.startswith("gitdir:"):
+        return _gitdir_pattern_matches(text.split(":", 1)[1], git_dir, config_dir, fold=False)
+    if lowered.startswith("onbranch:"):
+        if branch is None:
+            return False
+        return _wildmatch(text.split(":", 1)[1], branch, fold=False)
+    return False
+
+
+def _gitdir_pattern_matches(pattern: str, git_dir: Path, config_dir: Path, *, fold: bool) -> bool:
+    prepared = pattern.strip()
+    if prepared.startswith("~/"):
+        prepared = str(Path.home()) + prepared[1:]
+    elif prepared.startswith("./"):
+        prepared = str(config_dir) + prepared[1:]
+    elif not prepared.startswith("/"):
+        prepared = "**/" + prepared
+    if prepared.endswith("/"):
+        prepared += "**"
+    try:
+        target = str(git_dir.resolve())
+    except OSError:
+        target = str(git_dir)
+    return _wildmatch(prepared, target, fold=fold)
+
+
+def _wildmatch(pattern: str, text: str, *, fold: bool) -> bool:
+    """Git-style glob: `*` does not cross `/`, `**` does, `?` is one character."""
+    if fold:
+        pattern = pattern.lower()
+        text = text.lower()
+    memo: Dict[Tuple[int, int], bool] = {}
+
+    def rec(index: int, cursor: int) -> bool:
+        key = (index, cursor)
+        if key in memo:
+            return memo[key]
+        if index == len(pattern):
+            ok = cursor == len(text)
+        elif pattern.startswith("**", index):
+            ok = False
+            nxt = index + 2
+            end = cursor
+            while True:
+                if rec(nxt, end):
+                    ok = True
+                    break
+                if end >= len(text):
+                    break
+                end += 1
+        elif pattern[index] == "*":
+            ok = False
+            end = cursor
+            while True:
+                if rec(index + 1, end):
+                    ok = True
+                    break
+                if end >= len(text) or text[end] == "/":
+                    break
+                end += 1
+        elif pattern[index] == "?":
+            ok = cursor < len(text) and text[cursor] != "/" and rec(index + 1, cursor + 1)
+        else:
+            ok = (
+                cursor < len(text)
+                and pattern[index] == text[cursor]
+                and rec(index + 1, cursor + 1)
+            )
+        memo[key] = ok
+        return ok
+
+    return rec(0, 0)
 
 
 def _clone_template_reason(
@@ -1975,7 +2106,9 @@ def _cmake_files(
         # A configure reads the toolchain and the project-include files.
         # `cmake -P` does not. The last `-D` or `--toolchain` wins.
         raw_paths.extend((raw, False) for raw in _cmake_configure_files(words))
-        raw_paths.append((source or (positionals[0] if positionals else "."), True))
+        source_raw = source or (positionals[0] if positionals else ".")
+        raw_paths.extend((raw, False) for raw in _cmake_named_includes(words, cwd, source_raw))
+        raw_paths.append((source_raw, True))
     paths: List[Path] = []
     for raw, is_source in raw_paths:
         if not raw:
@@ -2121,6 +2254,9 @@ def _cargo_reason(
         bases.insert(0, manifest_path.parent)
     wrappers: List[object] = []
     runners: List[object] = []
+    build_flags: object = None
+    cfg_flags: object = None
+    cfg_linker: object = None
     for base in bases:
         for path in _cargo_config_files(base, root):
             if not path.exists() and not path.is_symlink():
@@ -2138,9 +2274,23 @@ def _cargo_reason(
                 wrappers.append(build.get("rustc-wrapper"))
             target = parsed.get("target") if isinstance(parsed, dict) else None
             if isinstance(target, dict):
-                for table in target.values():
-                    if isinstance(table, dict) and "runner" in table:
+                for name, table in target.items():
+                    if not isinstance(table, dict):
+                        continue
+                    if "runner" in table:
                         runners.append(table.get("runner"))
+                    if base == bases[0] and _cfg_all_name(str(name)):
+                        if cfg_flags is None and "rustflags" in table:
+                            cfg_flags = table.get("rustflags")
+                        if cfg_linker is None and "linker" in table:
+                            cfg_linker = table.get("linker")
+            if (
+                base == bases[0]
+                and build_flags is None
+                and isinstance(build, dict)
+                and "rustflags" in build
+            ):
+                build_flags = build.get("rustflags")
     for raw in _flag_values(words, "--config"):
         wrapper = _first_group(_WRAPPER_VALUE.search(raw))
         runner = _first_group(_RUNNER_VALUE.search(raw))
@@ -2171,7 +2321,97 @@ def _cargo_reason(
             reason = _cargo_value_reason(value, cwd, root, "runner")
             if reason:
                 return reason
+    if sub in _CARGO_LINK:
+        for value in _cargo_linkers(
+            assignments, parent, build_flags, cfg_flags, cfg_linker
+        ):
+            reason = _cargo_value_reason(value, cwd, root, "linker")
+            if reason:
+                return reason
     return None
+
+
+def _cfg_all_name(name: str) -> bool:
+    """True for `cfg(all())`, including the spaces Cargo accepts.
+
+    Any other cfg, and a named triple, stay out: they do not run on a host
+    build, and the host triple is not known without calling rustc.
+    """
+    return re.sub(r"\s+", "", name) == "cfg(all())"
+
+
+def _cargo_linkers(
+    assignments: Sequence[str],
+    parent: Dict[str, str],
+    build_flags: object,
+    cfg_flags: object,
+    cfg_linker: object,
+) -> List[object]:
+    """Linker programs a linking Cargo subcommand would actually run.
+
+    `CARGO_ENCODED_RUSTFLAGS` wins over `RUSTFLAGS`. Either one, even empty,
+    replaces `[build].rustflags`. `target.'cfg(all())'.rustflags` replaces the
+    build list. `CARGO_BUILD_RUSTFLAGS` is added on top of the file, and an
+    empty value adds nothing. The `cfg(all())` `linker` key still runs when
+    the flags name a different option.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    found: List[object] = []
+    if cfg_linker is not None:
+        found.append(cfg_linker)
+    encoded = _env_override("CARGO_ENCODED_RUSTFLAGS", assignments, parent)
+    rustflags = _env_override("RUSTFLAGS", assignments, parent)
+    extra = _env_override("CARGO_BUILD_RUSTFLAGS", assignments, parent)
+    groups: List[Sequence[str]] = []
+    if encoded is not None:
+        groups.append([part for part in encoded.split("\x1f") if part])
+    elif rustflags is not None:
+        groups.append(_split_rustflags(rustflags))
+    else:
+        chosen = cfg_flags if cfg_flags is not None else build_flags
+        if chosen is not None:
+            groups.append(_flag_list(chosen))
+        if extra is not None and extra.strip():
+            groups.append(_split_rustflags(extra))
+    for group in groups:
+        found.extend(_linkers_in_flags(group))
+    return found
+
+
+def _flag_list(value: object) -> List[str]:
+    if isinstance(value, list):
+        return [str(part) for part in value]
+    if isinstance(value, str):
+        return _split_rustflags(value)
+    return []
+
+
+def _split_rustflags(text: str) -> List[str]:
+    import shlex
+
+    try:
+        return shlex.split(text, posix=True)
+    except ValueError:
+        return text.split()
+
+
+def _linkers_in_flags(flags: Sequence[str]) -> List[str]:
+    found: List[str] = []
+    index = 0
+    while index < len(flags):
+        word = flags[index]
+        if word in {"-C", "--codegen"} and index + 1 < len(flags):
+            if flags[index + 1].startswith("linker="):
+                found.append(flags[index + 1].split("=", 1)[1])
+            index += 2
+            continue
+        for prefix in ("-Clinker=", "--codegen=linker="):
+            if word.startswith(prefix):
+                found.append(word[len(prefix) :])
+                break
+        index += 1
+    return found
 
 
 def _cargo_value_reason(value: object, cwd: Path, root: Path, kind: str) -> Optional[str]:
@@ -2268,6 +2508,36 @@ def _compiler_kind(program: str) -> str:
         return "g++"
     if name in {"gcc"} or name.startswith("gcc-") or name.endswith("-gcc"):
         return "gcc"
+    return ""
+
+
+def _resolved_compiler_kind(program: str, parent: Dict[str, str]) -> str:
+    """Kind for this argv0, following a `cc` or `c++` symlink.
+
+    On some systems those names are clang and `-B` runs `ld`. On others they
+    are gcc and `-B` runs `cc1`. The final symlink name selects the driver
+    already proved for `gcc` / `clang`. A regular file that is itself named
+    `cc` is not a driver: argv0 does not choose a different program.
+    """
+    kind = _compiler_kind(program)
+    if kind or program not in {"cc", "c++"}:
+        return kind
+    for directory in parent.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        candidate = Path(directory) / program
+        try:
+            if not candidate.exists() and not candidate.is_symlink():
+                continue
+        except OSError:
+            continue
+        if not candidate.is_symlink():
+            return ""
+        try:
+            final = candidate.resolve(strict=True)
+        except OSError:
+            return ""
+        return _compiler_kind(final.name.lower())
     return ""
 
 
@@ -2453,6 +2723,188 @@ def _cmake_configure_files(words: Sequence[str]) -> List[str]:
             if part.strip():
                 found.append(part.strip())
     return found
+
+
+def _cmake_named_includes(words: Sequence[str], cwd: Path, source_raw: str) -> List[str]:
+    """`CMAKE_PROJECT_<NAME>_INCLUDE` files for project() calls configure runs.
+
+    The name comes from the top-level list and from a literal
+    `add_subdirectory` that is not inside `if(FALSE)`, `if(0)`, or `if(OFF)`.
+    A relative path is the source directory of the `project()` that names it.
+    `if(FALSE)`'s `else()` still runs. An unknown `if()` is scanned.
+    """
+    source = _resolve(cwd, source_raw)
+    if source.is_symlink() or not source.is_dir():
+        return []
+    chosen = _cmake_dash_values(words)
+    projects = _cmake_project_dirs(source / "CMakeLists.txt")
+    found: List[str] = []
+    for name, directory in projects:
+        for suffix in ("_INCLUDE_BEFORE", "_INCLUDE"):
+            raw = chosen.get(f"CMAKE_PROJECT_{name}{suffix}", "")
+            for part in raw.split(";"):
+                part = part.strip()
+                if not part:
+                    continue
+                path = Path(part)
+                if not path.is_absolute():
+                    path = directory / part
+                found.append(str(path))
+    return found
+
+
+def _cmake_dash_values(words: Sequence[str]) -> Dict[str, str]:
+    chosen: Dict[str, str] = {}
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name == "-D" or name.startswith("-D"):
+            raw = value if name == "-D" and eq else ""
+            if name == "-D" and not eq and index + 1 < len(words):
+                raw = words[index + 1]
+                index += 1
+            elif name.startswith("-D") and name != "-D":
+                raw = name[2:] + (("=" + value) if eq else "")
+            key, sep, payload = raw.partition("=")
+            key = key.split(":", 1)[0].strip()
+            if sep and key.startswith("CMAKE_PROJECT_") and (
+                key.endswith("_INCLUDE") or key.endswith("_INCLUDE_BEFORE")
+            ):
+                if key not in {
+                    "CMAKE_PROJECT_INCLUDE",
+                    "CMAKE_PROJECT_INCLUDE_BEFORE",
+                }:
+                    chosen[key] = payload
+            index += 1
+            continue
+        index += 1
+    return chosen
+
+
+# `if(FALSE)`, `if(0)`, and `if(OFF)` were proved not to configure the branch.
+# Anything else, including `if(NOT FALSE)` and an unknown condition, is scanned.
+_CMAKE_DEAD = frozenset({"false", "0", "off"})
+
+
+def _cmake_project_dirs(path: Path, *, depth: int = 0, seen: Optional[set] = None) -> List[Tuple[str, Path]]:
+    """`(project name, directory of the list that declares it)`."""
+    if seen is None:
+        seen = set()
+    if depth > 8:
+        return []
+    key = os.path.normpath(str(path))
+    if key in seen or path.is_symlink():
+        return []
+    text, error = _read_trusted(path)
+    if error or text is None:
+        return []
+    seen.add(key)
+    directory = path.parent
+    names, subs = _cmake_active_projects(text)
+    found = [(name, directory) for name in names]
+    for raw in subs:
+        if not raw or raw.startswith(("$", "-")) or "{{" in raw:
+            continue
+        child = Path(raw)
+        if not child.is_absolute():
+            child = directory / raw
+        found.extend(
+            _cmake_project_dirs(child / "CMakeLists.txt", depth=depth + 1, seen=seen)
+        )
+    return found
+
+
+def _cmake_active_projects(text: str) -> Tuple[List[str], List[str]]:
+    """Project names and subdirectory paths outside a proved-dead `if`.
+
+    `if(FALSE)`, `if(0)`, and `if(OFF)` skip the then-branch. Their `else()`
+    runs. `if(TRUE)` and `if(NOT FALSE)` run the then-branch. Any other
+    condition is treated as live so a hidden `project()` is not missed.
+    """
+    cleaned = _strip_cmake_comments(text)
+    names: List[str] = []
+    subs: List[str] = []
+    frames: List[Tuple[bool, str]] = []
+    index = 0
+    limit = len(cleaned)
+
+    def dead() -> bool:
+        for then_dead, phase in frames:
+            if phase == "then" and then_dead:
+                return True
+            if phase == "else" and not then_dead:
+                return True
+        return False
+
+    def skip_space(cursor: int) -> int:
+        while cursor < limit and cleaned[cursor].isspace():
+            cursor += 1
+        return cursor
+
+    def keyword_at(cursor: int) -> Optional[str]:
+        cursor = skip_space(cursor)
+        match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", cleaned[cursor:])
+        if match is None:
+            return None
+        return match.group(0).lower()
+
+    while index < limit:
+        index = skip_space(index)
+        if index >= limit:
+            break
+        word = keyword_at(index)
+        if word is None:
+            index += 1
+            continue
+        start = skip_space(index)
+        after = start + len(word)
+        nxt = skip_space(after)
+        if nxt >= limit or cleaned[nxt] != "(":
+            index = after
+            continue
+        body = _balanced(cleaned, nxt + 1)
+        if body is None:
+            break
+        end = nxt + 1 + len(body) + 1
+        if word == "if":
+            cond = " ".join(body.strip().lower().split())
+            # A proved-dead condition skips the then-branch. Anything else,
+            # including an unknown condition, is scanned.
+            frames.append((cond in _CMAKE_DEAD, "then"))
+            index = end
+            continue
+        if word == "else" and frames:
+            then_dead, _phase = frames[-1]
+            frames[-1] = (then_dead, "else")
+            index = end
+            continue
+        if word == "endif" and frames:
+            frames.pop()
+            index = end
+            continue
+        if not dead() and word == "project":
+            name = _cmake_first_arg(body)
+            if name:
+                names.append(name)
+        elif not dead() and word == "add_subdirectory":
+            raw = _cmake_first_arg(body)
+            if raw:
+                subs.append(raw)
+        index = end
+    return names, subs
+
+
+def _cmake_first_arg(body: str) -> str:
+    token = _cmake_tokens(body)
+    if not token:
+        return ""
+    raw = token[0].strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        raw = raw[1:-1]
+    if not raw or "$" in raw or raw.startswith("-"):
+        return ""
+    return raw
 
 
 def _response_words(text: str) -> List[str]:
@@ -3356,6 +3808,81 @@ def _module_strings(module: str, value: object) -> List[str]:
     return []
 
 
+def _ansible_task_commands(task: dict) -> List[Tuple[str, str]]:
+    """`(module, text)` this task would run, including `local_action` and `action`.
+
+    `shell` `executable` is a program, proved for the dict form and for
+    `args.executable`. The `command` module ignores `executable`.
+    """
+    found: List[Tuple[str, str]] = []
+    task_args = task.get("args") if isinstance(task.get("args"), dict) else {}
+    for key, value in task.items():
+        if not isinstance(key, str):
+            continue
+        module = _ansible_module(key)
+        parsed_module = ""
+        texts: List[str] = []
+        executable = ""
+        if module in {"local_action", "action"}:
+            parsed = _parse_ansible_action(value)
+            if parsed is None:
+                continue
+            parsed_module, texts, executable = parsed
+        elif module in _ANSIBLE_MODULES:
+            parsed_module = module
+            texts = _module_strings(module, value)
+            if module == "shell":
+                executable = _ansible_executable(value) or str(task_args.get("executable") or "")
+        else:
+            continue
+        for text in texts:
+            found.append((parsed_module, text))
+        if parsed_module == "shell" and executable.strip():
+            found.append(("shell-executable", executable.strip()))
+    return found
+
+
+def _parse_ansible_action(value: object) -> Optional[Tuple[str, List[str], str]]:
+    if isinstance(value, str):
+        parts = value.split(None, 1)
+        if not parts:
+            return None
+        module = _ansible_module(parts[0])
+        if module not in _ANSIBLE_MODULES:
+            return None
+        text = parts[1].strip() if len(parts) > 1 else ""
+        return module, ([text] if text else []), ""
+    if not isinstance(value, dict):
+        return None
+    raw_module = value.get("module")
+    if not isinstance(raw_module, str) or not raw_module.strip():
+        return None
+    module = _ansible_module(raw_module)
+    if module not in _ANSIBLE_MODULES:
+        return None
+    args = value.get("args", value)
+    payload = args if args is not value else {
+        key: item for key, item in value.items() if key != "module"
+    }
+    texts = _module_strings(module, payload)
+    executable = _ansible_executable(value) if module == "shell" else ""
+    return module, texts, executable
+
+
+def _ansible_executable(value: object) -> str:
+    if not isinstance(value, dict):
+        return ""
+    direct = value.get("executable")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    args = value.get("args")
+    if isinstance(args, dict):
+        nested = args.get("executable")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return ""
+
+
 def _handler_labels(task: dict) -> List[str]:
     """Names and listen topics a handler answers. A notify matches either."""
     labels: List[str] = []
@@ -3488,21 +4015,13 @@ def _walk_task_list(
                 )
                 if err:
                     return err
-        shell_task = False
-        for key, value in task.items():
-            if not isinstance(key, str):
-                continue
-            module = _ansible_module(key)
-            if module not in _ANSIBLE_MODULES:
-                continue
-            shell_task = True
-            if check_mode or handlers_only:
-                continue
-            for text in _module_strings(module, value):
-                commands.append((module, text, base))
-        if shell_task and check_mode:
+        entries = _ansible_task_commands(task)
+        if entries and check_mode:
             continue
         if not handlers_only:
+            if not check_mode:
+                for module, text in entries:
+                    commands.append((module, text, base))
             if _task_can_notify(task):
                 notifies.extend(_notify_names(task))
             continue
@@ -3511,11 +4030,8 @@ def _walk_task_list(
         labels = _handler_labels(task)
         if not labels:
             continue
-        for key, value in task.items():
-            if isinstance(key, str) and _ansible_module(key) in _ANSIBLE_MODULES:
-                module = _ansible_module(key)
-                for text in _module_strings(module, value):
-                    handler_defs.append((labels, module, text, base))
+        for module, text in entries:
+            handler_defs.append((labels, module, text, base))
     return None
 
 
@@ -3604,11 +4120,15 @@ def _ansible_line_reason(text: str) -> Optional[str]:
     """A playbook PyYAML cannot load still hides `shell:` on its own line."""
     from tiancode.tools.execution import is_dangerous_command
 
-    pattern = re.compile(
+    direct = re.compile(
         r"(?i)^\s*-?\s*(?:[\w.]+\.)?(command|shell|raw|script)\s*:\s*(.+?)\s*$"
     )
+    action = re.compile(
+        r"(?i)^\s*-?\s*(?:local_action|action)\s*:\s*(?:[\w.]+\.)?(command|shell|raw|script)\s+(.+?)\s*$"
+    )
     for line in text.splitlines():
-        match = pattern.match(_strip_hash_comment(line).strip())
+        stripped = _strip_hash_comment(line).strip()
+        match = direct.match(stripped) or action.match(stripped)
         if match and is_dangerous_command(match.group(2).strip()):
             return "Ansible playbook 含高危命令，已拒绝执行"
     return None
@@ -3631,6 +4151,11 @@ def _ansible_command_reason(commands: Sequence[Tuple[str, str, Path]], root: Pat
                 return err
             if body and _text_runs_danger(body):
                 return "Ansible playbook 含高危命令，已拒绝执行"
+            continue
+        if module == "shell-executable":
+            reason = _program_text_reason(text, base, root, "Ansible shell 的 executable ")
+            if reason:
+                return reason
             continue
         if is_dangerous_command(text):
             return "Ansible playbook 含高危命令，已拒绝执行"
