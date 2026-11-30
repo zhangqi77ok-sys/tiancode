@@ -1,8 +1,10 @@
 """Core LangGraph-powered orchestration engine for TianCode."""
 
+import http.client
 import logging
 import re
 import signal
+import ssl
 import time
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Union
@@ -32,19 +34,61 @@ from tiancode.tools.execution import create_execution_tools
 from tiancode.tools.file_ops import create_file_tools
 
 
-def is_transient_llm_error(exc: Exception) -> bool:
-    """Return True only for transient network, gateway (502/503/504), timeout, or 429 errors."""
-    if isinstance(exc, (TimeoutError, ConnectionError)):
+DEFAULT_RECURSION_LIMIT = 100
+MAX_AUTO_STEP_CONTINUATIONS = 5
+
+_TRANSIENT_CLASS_MARKERS = (
+    "transporterror",
+    "networkerror",
+    "protocolerror",
+    "timeoutexception",
+    "connecterror",
+    "writeerror",
+    "proxyerror",
+    "pooltimeout",
+    "timeout",
+    "ratelimit",
+    "apiconnection",
+    "remoteprotocol",
+    "readerror",
+    "internalservererror",
+)
+_TRANSIENT_MSG_MARKERS = (
+    "timed out",
+    "connection reset",
+    "connection aborted",
+    "eof occurred in violation of protocol",
+    "incomplete chunked read",
+    "peer closed connection",
+    "server disconnected",
+)
+
+
+def _is_single_transient_error(exc: BaseException) -> bool:
+    """Inspect one exception object (without chaining) for transient network/gateway markers."""
+    if isinstance(exc, (TimeoutError, ConnectionError, BrokenPipeError, ssl.SSLError, http.client.IncompleteRead)):
         return True
-    if getattr(exc, "status_code", None) in (408, 429, 502, 503, 504):
+    if getattr(exc, "status_code", None) in (408, 429, 500, 502, 503, 504):
         return True
-    cls_name = type(exc).__name__.lower()
-    if any(k in cls_name for k in ("timeout", "ratelimit", "apiconnection", "remoteprotocol", "readerror")):
+    mro_names = " ".join(cls.__name__.lower() for cls in type(exc).__mro__)
+    if any(marker in mro_names for marker in _TRANSIENT_CLASS_MARKERS):
         return True
     msg = str(exc).lower()
-    return bool(re.search(r"\b(?:429|502|503|504)\b", msg)) or any(
-        k in msg for k in ("timed out", "connection reset", "connection aborted")
-    )
+    return bool(re.search(r"\b(?:429|502|503|504)\b", msg)) or any(k in msg for k in _TRANSIENT_MSG_MARKERS)
+
+
+def is_transient_llm_error(exc: Exception) -> bool:
+    """Walk __cause__/__context__ chain (up to 6 levels) for transient transport, gateway, or rate-limit errors."""
+    current: Optional[BaseException] = exc
+    seen: set[int] = set()
+    for _ in range(6):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        if _is_single_transient_error(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class TianCodeEngine:
@@ -314,15 +358,13 @@ class TianCodeEngine:
             from tiancode.cli.formatter import TerminalFormatter
             TerminalFormatter.print_info(f"检测到外部配置文件已更新，已自动动态重载连接 ({self.settings.model})！")
 
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 50}
+        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": DEFAULT_RECURSION_LIMIT}
         repair_pending_tool_calls(self, config)
         # Snapshot static prompt once per task to eliminate per-step disk scans and preserve KV cache
         self._task_system_prompt = self._build_static_system_prompt()
         seen_tools: set = set()
         splitter = ThinkTagStreamSplitter()
         before_tokens = self.usage_tracker.get_session_stats()[0].total_tokens if hasattr(self, "usage_tracker") else 0
-
-        from langgraph.errors import GraphRecursionError
 
         previous_sigint = signal.getsignal(signal.SIGINT)
 
@@ -338,10 +380,7 @@ class TianCodeEngine:
             sigint_installed = False
 
         try:
-            try:
-                yield from self._stream_graph_with_retry(prompt, config, seen_tools, splitter)
-            except GraphRecursionError:
-                yield {"type": "token", "content": "\n\n⚠️ [已达单轮推理步数上限 (50 步)，已保存当前分析进度；可继续追问或拆分子任务推进]\n"}
+            yield from self._stream_graph_with_retry(prompt, config, seen_tools, splitter)
             for kind, piece in splitter.flush():
                 yield {"type": kind, "content": piece}
 
@@ -389,6 +428,38 @@ class TianCodeEngine:
 
     _is_transient_stream_error = staticmethod(is_transient_llm_error)
 
+    def _authorize_step_continuation(self, continuation_round: int, config: Dict[str, Any]) -> tuple[bool, str]:
+        """Authorize continuing from checkpoint after hitting DEFAULT_RECURSION_LIMIT."""
+        get_state = getattr(getattr(self, "graph", None), "get_state", None)
+        if not callable(get_state):
+            return False, f"\n\n⚠️ [已达阶段推理步数上限 ({DEFAULT_RECURSION_LIMIT} 步)，已保存当前分析进度；可继续追问或拆分子任务推进]\n"
+        try:
+            snap = get_state(config)
+            if not getattr(snap, "values", None):
+                return False, f"\n\n⚠️ [已达阶段推理步数上限 ({DEFAULT_RECURSION_LIMIT} 步)，未发现可续跑断点，已安全停止]\n"
+        except Exception:
+            return False, f"\n\n⚠️ [已达阶段推理步数上限 ({DEFAULT_RECURSION_LIMIT} 步)，已保存当前分析进度；可继续追问推进]\n"
+
+        guard = getattr(self, "permission_guard", None)
+        if guard is None:
+            return False, f"\n\n⚠️ [已达阶段推理步数上限 ({DEFAULT_RECURSION_LIMIT} 步)，已停止]\n"
+        if guard.mode is PermissionMode.AUTO and continuation_round > MAX_AUTO_STEP_CONTINUATIONS:
+            return False, (
+                f"\n\n⚠️ [Auto 模式已达阶段步数上限且已连续自动续接 {MAX_AUTO_STEP_CONTINUATIONS} 次，"
+                "为防失控已暂停并保存进度；可输入“继续”接着推进]\n"
+            )
+        res = guard.confirm_step_continuation(DEFAULT_RECURSION_LIMIT, continuation_round)
+        if res.allowed:
+            if guard.mode is PermissionMode.AUTO:
+                note = f"\n\n⚡ [Auto 模式：已达阶段步数上限 ({DEFAULT_RECURSION_LIMIT} 步)，自动续接推进 (第 {continuation_round}/{MAX_AUTO_STEP_CONTINUATIONS} 次)...]\n"
+            else:
+                note = f"\n\n▶ [已确认继续执行下一阶段 ({DEFAULT_RECURSION_LIMIT} 步)...]\n"
+            return True, note
+        detail = res.reason or "用户取消继续执行，已保存当前分析进度。"
+        if "步数上限" not in detail:
+            detail = f"已达阶段推理步数上限 ({DEFAULT_RECURSION_LIMIT} 步) · {detail}"
+        return False, f"\n\n⚠️ [{detail}]\n"
+
     def _stream_graph_with_retry(
         self,
         prompt: str,
@@ -396,10 +467,14 @@ class TianCodeEngine:
         seen_tools: set,
         splitter: ThinkTagStreamSplitter,
     ) -> Generator[Dict[str, Any], None, None]:
-        """Stream LangGraph execution with bounded exponential retry on transient errors."""
+        """Stream LangGraph execution with HITL/Auto step continuation and transient retry."""
+        from langgraph.errors import GraphRecursionError
+
         max_retries = 2
+        transient_retries = 0
+        step_continuations = 0
         stream_input: Any = {"messages": [HumanMessage(content=prompt)]}
-        for attempt in range(max_retries + 1):
+        while True:
             try:
                 for item in self.graph.stream(stream_input, config=config, stream_mode="messages"):
                     if isinstance(item, tuple) and len(item) == 2:
@@ -407,16 +482,28 @@ class TianCodeEngine:
                     elif isinstance(item, dict):
                         yield item
                 return
+            except GraphRecursionError:
+                for kind, piece in splitter.flush():
+                    yield {"type": kind, "content": piece}
+                yield {"type": "pause_live"}
+                step_continuations += 1
+                allowed, note = self._authorize_step_continuation(step_continuations, config)
+                yield {"type": "token", "content": note}
+                if not allowed:
+                    return
+                transient_retries = 0
+                stream_input = None
             except Exception as exc:
-                if attempt >= max_retries or not self._is_transient_stream_error(exc):
+                if transient_retries >= max_retries or not self._is_transient_stream_error(exc):
                     raise
+                transient_retries += 1
                 for kind, piece in splitter.flush():
                     yield {"type": kind, "content": piece}
                 stream_input = self._prepare_stream_resume_input(prompt, config)
-                time.sleep(1.0 * (2 ** attempt))
+                time.sleep(1.0 * (2 ** (transient_retries - 1)))
                 yield {
                     "type": "token",
-                    "content": f"\n\n⚠️ [网络/网关瞬断 ({type(exc).__name__})，正在第 {attempt + 1}/{max_retries} 次重连续跑...]\n",
+                    "content": f"\n\n⚠️ [网络/网关瞬断 ({type(exc).__name__})，正在第 {transient_retries}/{max_retries} 次重连续跑...]\n",
                 }
 
     def _prepare_stream_resume_input(self, prompt: str, config: Dict[str, Any]) -> Any:

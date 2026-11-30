@@ -130,6 +130,12 @@ class TerminalFormatter:
     def _dispatch_stream_event(cls, state: "_StreamRenderState", event: Dict[str, Any]) -> None:
         """Route a single LangGraph stream event with single-Live mutual exclusion."""
         ev_type = event.get("type")
+        if ev_type == "pause_live":
+            state.stop_spinner()
+            state.flush_thinking()
+            state.flush_markdown()
+            return
+
         if ev_type == "thinking" and str(event.get("content", "")).strip():
             state.stop_spinner()
             state.flush_markdown()

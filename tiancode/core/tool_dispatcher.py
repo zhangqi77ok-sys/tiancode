@@ -19,6 +19,7 @@ READ_ONLY_TOOLS: FrozenSet[str] = frozenset({
     "web_fetch",
     "git_status",
     "git_diff",
+    "invoke_subagent",
 })
 
 DEFAULT_MAX_WORKERS = 4

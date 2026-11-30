@@ -73,6 +73,8 @@ SAFE_READ_TOOLS = frozenset({
 class PermissionGuard:
     """Thread-safe coordinator gate enforcing read-only, auto, and interactive approval/steering."""
 
+    _STEP_CONTINUATION_ACTION = "continue_execution"
+
     def __init__(
         self,
         mode: Union[PermissionMode, str] = PermissionMode.ASK,
@@ -117,6 +119,22 @@ class PermissionGuard:
             return PermissionCheckResult(allowed=True)
 
         return self._request_approval(tool_name, args if isinstance(args, dict) else {"raw_args": args})
+
+    def confirm_step_continuation(self, step_limit: int, continuation_round: int) -> PermissionCheckResult:
+        """Authorize continuing past a step-chunk limit (auto in AUTO/session-approved, HITL otherwise)."""
+        if self._mode is PermissionMode.AUTO or self._STEP_CONTINUATION_ACTION in self._session_approved_tools:
+            return PermissionCheckResult(allowed=True)
+        if self.prompt_fn is None:
+            return PermissionCheckResult(
+                allowed=False,
+                reason=f"已达阶段推理步数上限 ({step_limit} 步)，当前未提供交互确认回调，已停止。",
+            )
+        args = {
+            "阶段上限": f"{step_limit} 步",
+            "续跑轮次": f"第 {continuation_round} 次",
+            "说明": "y=继续下一阶段 | a=本会话自动续跑 | e=输入指导后停止 | n=停止并保留进度",
+        }
+        return self._request_approval(self._STEP_CONTINUATION_ACTION, args)
 
     def _request_approval(self, tool_name: str, args: Dict[str, Any]) -> PermissionCheckResult:
         """Prompt operator via callback using strict fail-closed and human-steering semantics."""

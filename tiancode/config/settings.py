@@ -73,7 +73,7 @@ class Settings:
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-chat"
     temperature: float = 0.0
-    timeout_seconds: int = 15
+    timeout_seconds: int = 30
     max_history_messages: int = 40
     max_context_chars: int = 60000
     work_dir: Path = Path(".")
@@ -118,7 +118,7 @@ class Settings:
         resolved_work_dir = work_dir or Path(os.environ.get("TIANCODE_WORK_DIR", ".")).resolve()
 
         raw_timeout = user_cfg.get("timeout_seconds")
-        timeout_seconds = raw_timeout if type(raw_timeout) is int and raw_timeout > 0 else 15
+        timeout_seconds = raw_timeout if type(raw_timeout) is int and raw_timeout > 0 else 30
 
         raw_max_hist = user_cfg.get("max_history_messages")
         max_history = raw_max_hist if type(raw_max_hist) is int and raw_max_hist > 1 else 40
