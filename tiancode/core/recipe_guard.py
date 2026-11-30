@@ -23,10 +23,14 @@ the file is read. Make runs those functions and recipe lines through `SHELL`.
 A command-line `SHELL` replaces the makefile, including for `$(shell)` while
 the file is read; `make -n` still does not start a recipe. The environment
 `SHELL` is ignored. When a target has no recipe and a built-in source is
-already in the directory, that rule's tool is checked: `CC` for C, `.S`, and
-a link, `CXX` for `.cc` / `.cpp`, `YACC`, `LEX`, `AS`, `FC`, `TEX`, and
-`MAKEINFO` for the matching source. The first source GNU make 4.3 would pick
-wins. A tool that was not set is the system one and is left alone.
+already in the directory, that rule's tool is checked. GNU make 4.3's
+order is followed: `YACC`, `LEX`, `CTANGLE`, then `CC` / `CXX` / `PC` /
+`FC` / `OBJC` / `AS` / `M2C` for the object or the link, `CC` again to
+preprocess `.S` into `.s` and to link `.s` / `.S`, `TEX` / `TEXI2DVI`,
+`MAKEINFO`, `CWEAVE`, `WEAVE`, and `TANGLE`. The first source that is
+already present wins. A tool that was not set is the system one and is
+left alone. `.s` to `.o` uses `AS`, not `CC`. `.S` to `.o` uses `CC`, not
+`CPP`.
 """
 
 from __future__ import annotations
@@ -795,19 +799,52 @@ def _dangerous_recipe(text: str) -> bool:
 
 # GNU make 4.3's built-in order for the rules that were proved to run.
 # An empty target suffix is the link rule (`%: %.o` before `%: %.c`).
+# A `.c` and a `.cc` for the same stem use `CC`, which is make's order.
+# Linking a lone `.cc` / `.cpp` / `.C` uses `CXX`. Linking a lone `.s` or
+# `.S` uses `CC`, not `AS`.
 _BUILTIN_RULES = (
     (".c", ".y", "YACC"),
     (".c", ".l", "LEX"),
+    (".c", ".w", "CTANGLE"),
+    (".m", ".ym", "YACC"),
+    (".r", ".l", "LEX"),
     (".o", ".c", "CC"),
     (".o", ".cc", "CXX"),
+    (".o", ".C", "CXX"),
     (".o", ".cpp", "CXX"),
+    (".o", ".p", "PC"),
     (".o", ".f", "FC"),
+    (".o", ".F", "FC"),
+    (".o", ".m", "OBJC"),
+    (".o", ".r", "FC"),
     (".o", ".s", "AS"),
     (".o", ".S", "CC"),
+    (".o", ".mod", "M2C"),
+    (".s", ".S", "CC"),
+    (".sym", ".def", "M2C"),
     (".dvi", ".tex", "TEX"),
+    (".dvi", ".texinfo", "TEXI2DVI"),
+    (".dvi", ".texi", "TEXI2DVI"),
+    (".dvi", ".txinfo", "TEXI2DVI"),
+    (".info", ".texinfo", "MAKEINFO"),
     (".info", ".texi", "MAKEINFO"),
+    (".info", ".txinfo", "MAKEINFO"),
+    (".tex", ".w", "CWEAVE"),
+    (".tex", ".web", "WEAVE"),
+    (".p", ".web", "TANGLE"),
     ("", ".o", "CC"),
     ("", ".c", "CC"),
+    ("", ".cc", "CXX"),
+    ("", ".C", "CXX"),
+    ("", ".cpp", "CXX"),
+    ("", ".p", "PC"),
+    ("", ".f", "FC"),
+    ("", ".F", "FC"),
+    ("", ".m", "OBJC"),
+    ("", ".r", "FC"),
+    ("", ".s", "CC"),
+    ("", ".S", "CC"),
+    ("", ".mod", "M2C"),
 )
 
 
@@ -817,8 +854,10 @@ def _builtin_c_variable(target: str, directory: Path) -> str:
     The source has to already be in the working directory. The first matching
     rule in `_BUILTIN_RULES` wins, which is make 4.3's order. A target named
     `hello.c` is not a link of `hello.c.c`. `make CC=... hello` with `hello.c`
-    present was proved, and so were `YACC`, `LEX`, `AS`, `FC`, `CXX`, `TEX`,
-    and `MAKEINFO`. An `echo` recipe named `all` does not consult them.
+    present was proved. The same pass proved `YACC`, `LEX`, `AS`, `FC`,
+    `CXX`, `TEX`, and `MAKEINFO`, and later `PC`, `OBJC`, `M2C`, `CTANGLE`,
+    `CWEAVE`, `TANGLE`, `WEAVE`, and `TEXI2DVI`. An `echo` recipe named `all`
+    does not consult them.
     """
     if not target:
         return ""

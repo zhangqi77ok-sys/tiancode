@@ -16,9 +16,9 @@ playbook task (`command` / `shell` / `raw` / `script`, including
 `CMAKE_PROJECT_<NAME>_INCLUDE` file, and a Cargo linker from `RUSTFLAGS`,
 `build.rustflags`, or `target.'cfg(all())'`. Global git config, a non-shell
 alias, and Cargo's `rustc` / `rustdoc` programs are read the same way.
-`TAR_OPTIONS`, a cgo `CC`/`CXX`, `CARGO_TARGET_<triple>_RUNNER`, and a
-CMake `--build` custom command are read the same way. A
-symlink is not followed.
+`TAR_OPTIONS`, a cgo `CC`/`CXX`, `CARGO_TARGET_<triple>_RUNNER`, a
+CMake `--build` custom command, and a C compiler or linker launcher in
+the CMake cache are read the same way. A symlink is not followed.
 This is not a language parser, and it does not start the tool to ask it.
 """
 
@@ -341,9 +341,13 @@ def _git_attribute_reason(
     `cat-file -p`, `--batch`, and passing both conversion flags do not.
     `diff.<name>.command` runs for `git diff`.
     `merge.<name>.driver` runs for `git merge`, `cherry-pick`, `rebase`,
-    `am -3`, `apply --3way`/`-3`, and `stash apply`/`pop`. A patch that
-    applies without the three-way fallback does not run the driver; the guard
-    still refuses when three-way is left on, the same way `am -3` does.
+    `merge-tree` (including the older three-tree form), `am -3`,
+    `apply --3way`/`-3`, and `stash apply`/`pop`. `checkout -m` / `--merge`
+    and `checkout --conflict=merge` run it, and so do `switch -m` / `--merge`
+    and `restore --merge` / `--conflict=merge`. A plain checkout or switch
+    does not. A patch that applies without the three-way fallback does not
+    run the driver; the guard still refuses when three-way is left on, the
+    same way `am -3` does.
     A worktree `git diff` runs `clean`;
     `--cached` and a two-commit diff do not. `hash-object` runs `clean`
     for a path unless `--no-filters`. `read-tree --reset -u` and
@@ -405,8 +409,10 @@ def _git_attribute_reason(
     # `diff.<name>.command` was proved for `git diff` only. `log --ext-diff`
     # runs `diff.external` and does not run the attribute command.
     external = sub == "diff"
-    merge_driver = sub in {"merge", "cherry-pick", "rebase"} or stash_action in {"apply", "pop"}
+    merge_driver = sub in {"merge", "cherry-pick", "rebase", "merge-tree"} or stash_action in {"apply", "pop"}
     if sub in {"am", "apply"} and _am_three_way(args):
+        merge_driver = True
+    if _recreates_merge(sub, args):
         merge_driver = True
     # `status` still runs `clean`. A process filter replaces that clean command.
     # Git 2.56 also starts that process for `git status` when a filtered file is dirty.
@@ -452,6 +458,38 @@ def _git_attribute_reason(
         if (kind, name) in selected:
             return "git 的属性过滤器会执行高危命令，已拒绝执行"
     return None
+
+
+def _conflict_style_merge(args: Sequence[str]) -> bool:
+    """True when `--conflict=merge` is present. `--conflict=diff3` is not that."""
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            return False
+        name, eq, value = word.partition("=")
+        if name == "--conflict":
+            style = value if eq else (args[index + 1] if index + 1 < len(args) else "")
+            if style == "merge":
+                return True
+        index += 1
+    return False
+
+
+def _recreates_merge(sub: str, args: Sequence[str]) -> bool:
+    """True when this command was proved to run a merge driver outside `git merge`.
+
+    `checkout -m` / `--merge` and `switch -m` / `--merge` merge local changes.
+    `checkout --conflict=merge` and `restore --merge` / `--conflict=merge`
+    rebuild a conflict. A plain checkout, switch, or restore does not.
+    """
+    from tiancode.tools.hidden_exec import _flag_present
+
+    if sub in {"checkout", "switch"} and _flag_present(args, frozenset({"-m", "--merge"})):
+        return True
+    if sub == "restore" and _flag_present(args, frozenset({"--merge"})):
+        return True
+    return sub in {"checkout", "restore"} and _conflict_style_merge(args)
 
 
 def _log_shows_patch(args: Sequence[str]) -> bool:
@@ -2698,6 +2736,10 @@ def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional
     An `ALL` custom target runs on the default build. A named `--target`
     runs that target. `POST_BUILD` runs with the target it is attached to.
     A target that is not `ALL` and not named does not run.
+    `CMAKE_C_COMPILER_LAUNCHER` runs when a `.c` file in that build is
+    compiled. `CMAKE_C_LINKER_LAUNCHER` runs when such an executable is
+    linked. A static library compiles and does not use the link launcher.
+    A custom target that does not compile does not run either launcher.
     """
     from tiancode.tools.execution import is_dangerous_command
 
@@ -2734,7 +2776,74 @@ def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional
         rendered = " ".join(argv)
         if rendered and is_dangerous_command(rendered):
             return "CMake 构建会执行高危命令，已拒绝执行"
+    launcher = _cmake_cache_value(cache, "CMAKE_C_COMPILER_LAUNCHER")
+    linker = _cmake_cache_value(cache, "CMAKE_C_LINKER_LAUNCHER")
+    if launcher or linker:
+        compiles, links = _cmake_c_build(text, targets)
+        if compiles and launcher and is_dangerous_command(launcher):
+            return "CMake 的 C 编译启动器会执行高危命令，已拒绝执行"
+        if links and linker and is_dangerous_command(linker):
+            return "CMake 的 C 链接启动器会执行高危命令，已拒绝执行"
     return None
+
+
+def _cmake_cache_value(cache: str, key: str) -> str:
+    """The value of one `CMakeCache.txt` entry. A missing key is empty."""
+    prefix = key + ":"
+    for line in cache.splitlines():
+        if not line.startswith(prefix):
+            continue
+        return line.split("=", 1)[1].strip() if "=" in line else ""
+    return ""
+
+
+def _cmake_c_targets(cleaned: str) -> List[Tuple[str, str, bool]]:
+    """`(name, kind, excluded)` for targets whose arguments include a `.c` file.
+
+    `kind` is `executable` or `library`. A `.C` file is C++ and is not one.
+    """
+    found: List[Tuple[str, str, bool]] = []
+    for kind, pattern in (
+        ("executable", r"\badd_executable\s*\("),
+        ("library", r"\badd_library\s*\("),
+    ):
+        for match in re.finditer(pattern, cleaned, re.IGNORECASE):
+            body = _balanced(cleaned, match.end())
+            if body is None:
+                continue
+            tokens = _cmake_tokens(body)
+            if not tokens:
+                continue
+            rest = tokens[1:]
+            compiles = any(
+                token.endswith(".c") and not token.startswith("$")
+                for token in rest
+            )
+            if not compiles:
+                continue
+            excluded = any(token.upper() == "EXCLUDE_FROM_ALL" for token in rest)
+            found.append((tokens[0], kind, excluded))
+    return found
+
+
+def _cmake_c_build(text: str, targets: Sequence[str]) -> Tuple[bool, bool]:
+    """Whether this build compiles a `.c` file, and whether it links an executable.
+
+    The default build skips `EXCLUDE_FROM_ALL`. A named `--target` is only
+    that target. A custom target is neither.
+    """
+    cleaned = _strip_cmake_comments(text)
+    default = not targets or all(name in _CMAKE_DEFAULT_TARGETS for name in targets)
+    named = set() if default else set(targets)
+    compiles = False
+    links = False
+    for name, kind, excluded in _cmake_c_targets(cleaned):
+        if not (name in named or (default and not excluded)):
+            continue
+        compiles = True
+        if kind == "executable":
+            links = True
+    return compiles, links
 
 
 def _cmake_build_args(words: Sequence[str]) -> Tuple[str, List[str], Optional[str]]:

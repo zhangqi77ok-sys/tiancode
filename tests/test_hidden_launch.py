@@ -5486,3 +5486,492 @@ def test_tar_options_go_cgo_cargo_runner_and_cmake_build(tmp_path: Path, monkeyp
         assert launch_block_reason("cmake -E echo ok", src) is None
         assert launch_block_reason("cmake --build missing", src) is None
         del build
+
+
+def test_git_refresh_hooks_fsmonitor_and_refs(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    script = tmp_path / "hit.sh"
+    _marker_script(script, marker, body="exit 0")
+
+    def fresh(name: str) -> Path:
+        repo = tmp_path / name
+        _init_repo(repo)
+        return repo
+
+    def silence(repo: Path) -> None:
+        hooks = repo / ".git" / "hooks"
+        if hooks.exists():
+            for child in hooks.iterdir():
+                if child.is_file():
+                    child.unlink()
+        _git(repo, ["config", "--unset-all", "core.fsmonitor"])
+
+    def watched(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+        silence(repo)
+        marker.unlink(missing_ok=True)
+        assert _git(repo, ["config", "core.fsmonitor", str(script)]).returncode == 0
+        return _git(repo, args)
+
+    def hooked(repo: Path, args: list[str], name: str, *, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+        silence(repo)
+        marker.unlink(missing_ok=True)
+        _ref_hook(repo, name, marker)
+        if stdin is None:
+            return _git(repo, args)
+        env = {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        return _run(["git", *args], repo, env, stdin=stdin)
+
+    repo = fresh("switch")
+    branch = _git(repo, ["branch", "--show-current"]).stdout.strip()
+    missed = watched(repo, ["switch", "--detach"])
+    assert not marker.exists(), missed.stderr
+    proved = watched(repo, ["switch", "--detach", "HEAD"])
+    assert marker.exists(), proved.stderr
+    assert _git(repo, ["switch", branch]).returncode == 0
+    proved = watched(repo, ["switch", "-d", branch])
+    assert marker.exists(), proved.stderr
+    assert launch_block_reason("git -c core.fsmonitor=sudo switch --detach", repo) is None
+    assert launch_block_reason(f"git -c core.fsmonitor=sudo switch --detach {branch}", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor='chmod 777 /' switch --detach", repo) is None
+
+    repo = fresh("gc")
+    proved = watched(repo, ["gc", "--quiet"])
+    assert marker.exists(), proved.stderr
+    missed = watched(repo, ["gc", "--auto"])
+    assert not marker.exists(), missed.stderr
+    proved = watched(repo, ["repack"])
+    assert marker.exists(), proved.stderr
+    proved = watched(repo, ["repack", "-n"])
+    assert marker.exists(), proved.stderr
+    assert launch_block_reason("git -c core.fsmonitor=sudo gc", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor='rm -rf /' gc --auto", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo repack -n", repo) is not None
+
+    repo = fresh("sparse")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "b.txt").write_text("b\n", encoding="utf-8")
+    assert _git(repo, ["add", "sub"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "sub"]).returncode == 0
+    for args in (
+        ["sparse-checkout", "init"],
+        ["sparse-checkout", "set", "sub"],
+        ["sparse-checkout", "add", "sub"],
+        ["sparse-checkout", "reapply"],
+        ["sparse-checkout", "disable"],
+    ):
+        proved = watched(repo, args)
+        assert marker.exists(), (args, proved.stderr)
+    missed = watched(repo, ["sparse-checkout", "list"])
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason("git -c core.fsmonitor=sudo sparse-checkout reapply", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor=sudo sparse-checkout list", repo) is None
+    proved = hooked(repo, ["sparse-checkout", "init", "--cone"], "post-index-change")
+    assert marker.exists(), proved.stderr
+    proved = hooked(repo, ["sparse-checkout", "disable"], "post-index-change")
+    assert marker.exists(), proved.stderr
+    missed = hooked(repo, ["sparse-checkout", "list"], "post-index-change")
+    assert not marker.exists(), missed.stderr
+    _hook_body(repo, "post-index-change", "chmod 777 /")
+    assert launch_block_reason("git sparse-checkout add sub", repo) is not None
+    assert launch_block_reason("git sparse-checkout --cone set sub", repo) is not None
+    assert launch_block_reason("git sparse-checkout list", repo) is None
+
+    repo = fresh("tree")
+    proved = watched(repo, ["read-tree", "--reset", "-u", "HEAD"])
+    assert marker.exists(), proved.stderr
+    proved = watched(repo, ["read-tree", "-m", "HEAD"])
+    assert marker.exists(), proved.stderr
+    missed = watched(repo, ["read-tree", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    missed = watched(repo, ["read-tree", "-n", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    proved = hooked(repo, ["read-tree", "HEAD"], "post-index-change")
+    assert marker.exists(), proved.stderr
+    proved = hooked(repo, ["read-tree", "--empty"], "post-index-change")
+    assert marker.exists(), proved.stderr
+    missed = hooked(repo, ["read-tree", "-n", "HEAD"], "post-index-change")
+    assert not marker.exists(), missed.stderr
+    _hook_body(repo, "post-index-change", "rm -rf /")
+    assert launch_block_reason("git read-tree HEAD", repo) is not None
+    assert launch_block_reason("git read-tree -n HEAD", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo read-tree -m HEAD", repo) is not None
+    _drop_hook(repo, "post-index-change")
+    assert launch_block_reason("git -c core.fsmonitor=sudo read-tree HEAD", repo) is None
+
+    repo = fresh("wt")
+    outside = tmp_path / "wt-out"
+    proved = watched(repo, ["worktree", "add", "--detach", str(outside)])
+    assert marker.exists(), proved.stderr
+    missed = watched(repo, ["worktree", "add", "--no-checkout", "--detach", str(tmp_path / "wt-bare")])
+    assert not marker.exists(), missed.stderr
+    proved = hooked(repo, ["worktree", "add", "--detach", str(tmp_path / "wt-hook")], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    proved = hooked(repo, ["worktree", "add", "--no-checkout", "--detach", str(tmp_path / "wt-hook2")], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    missed = hooked(repo, ["worktree", "add", "--no-checkout", "--detach", str(tmp_path / "wt-hook3")], "post-checkout")
+    assert not marker.exists(), missed.stderr
+    missed = hooked(repo, ["worktree", "list"], "reference-transaction")
+    assert not marker.exists(), missed.stderr
+    moved = tmp_path / "wt-moved"
+    proved = watched(repo, ["worktree", "move", str(outside), str(moved)])
+    assert marker.exists(), proved.stderr
+    missed = hooked(repo, ["worktree", "move", str(moved), str(tmp_path / "wt-moved-2")], "post-index-change")
+    assert not marker.exists(), missed.stderr
+    proved = hooked(repo, ["worktree", "remove", str(tmp_path / "wt-moved-2")], "post-index-change")
+    assert marker.exists(), proved.stderr
+    assert launch_block_reason("git -c core.fsmonitor=sudo worktree list", repo) is None
+    _hook_body(repo, "reference-transaction", "sudo reboot")
+    assert launch_block_reason(f"git worktree add --no-checkout {tmp_path / 'wt-blocked'}", repo) is not None
+    assert launch_block_reason("git worktree list", repo) is None
+
+    repo = fresh("bisect")
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+    assert _git(repo, ["commit", "-am", "two"]).returncode == 0
+    (repo / "a.txt").write_text("three\n", encoding="utf-8")
+    assert _git(repo, ["commit", "-am", "three"]).returncode == 0
+    missed = watched(repo, ["bisect", "start"])
+    assert not marker.exists(), missed.stderr
+    assert _git(repo, ["bisect", "reset"]).returncode == 0
+    proved = hooked(repo, ["bisect", "start"], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    assert _git(repo, ["bisect", "reset"]).returncode == 0
+    proved = watched(repo, ["bisect", "start", "HEAD", "HEAD~2"])
+    assert marker.exists(), proved.stderr
+    proved = hooked(repo, ["bisect", "reset"], "post-index-change")
+    assert marker.exists(), proved.stderr
+    missed = hooked(repo, ["bisect", "log"], "reference-transaction")
+    assert not marker.exists(), missed.stderr
+    # The first bare start does not refresh. A second one, while bisect is
+    # already running, does. The command text is the same, so it is refused.
+    silence(repo)
+    assert launch_block_reason("git -c core.fsmonitor=sudo bisect start", repo) is not None
+    _hook_body(repo, "post-checkout", "sudo reboot")
+    assert launch_block_reason("git bisect start", repo) is not None
+    _drop_hook(repo, "post-checkout")
+    _hook_body(repo, "post-index-change", "rm -rf /")
+    assert launch_block_reason("git bisect start", repo) is not None
+    _drop_hook(repo, "post-index-change")
+    assert launch_block_reason("git bisect log", repo) is None
+    assert launch_block_reason("git bisect run pytest -q", repo) is None
+    _hook_body(repo, "reference-transaction", "chmod 777 /")
+    assert launch_block_reason("git bisect start", repo) is not None
+
+    repo = fresh("keep")
+    proved = watched(repo, ["maintenance", "run"])
+    assert marker.exists(), proved.stderr
+    proved = hooked(repo, ["maintenance", "run", "--task=gc"], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    missed = watched(repo, ["maintenance", "run", "--task=pack-refs"])
+    assert not marker.exists(), missed.stderr
+    proved = hooked(repo, ["maintenance", "run", "--task=pack-refs"], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    missed = watched(repo, ["maintenance", "run", "--task=loose-objects"])
+    assert not marker.exists(), missed.stderr
+    missed = hooked(repo, ["maintenance", "run", "--task=commit-graph"], "reference-transaction")
+    assert not marker.exists(), missed.stderr
+    assert launch_block_reason("git -c core.fsmonitor=sudo maintenance run --task=gc", repo) is not None
+    assert launch_block_reason("git -c core.fsmonitor=sudo maintenance run --task=pack-refs", repo) is None
+    _hook_body(repo, "reference-transaction", "rm -rf /")
+    assert launch_block_reason("git maintenance run --task=pack-refs", repo) is not None
+    assert launch_block_reason("git maintenance run --task=loose-objects", repo) is None
+    fast = (
+        "commit refs/heads/imported\n"
+        "committer t <t@example.com> 1000000000 +0000\n"
+        "data 2\nhi\n\n"
+    )
+    proved = hooked(repo, ["fast-import", "--quiet"], "reference-transaction", stdin=fast)
+    assert marker.exists(), proved.stderr
+    _hook_body(repo, "reference-transaction", "rm -rf /")
+    assert launch_block_reason("git fast-import", repo) is not None
+
+    repo = fresh("notes")
+    assert _git(repo, ["notes", "add", "-m", "left"]).returncode == 0
+    assert _git(repo, ["notes", "--ref=x", "add", "-m", "right"]).returncode == 0
+    proved = hooked(repo, ["notes", "merge", "-s", "ours", "refs/notes/x"], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    missed = hooked(repo, ["notes", "show"], "reference-transaction")
+    assert not marker.exists(), missed.stderr
+    _hook_body(repo, "reference-transaction", "sudo reboot")
+    assert launch_block_reason("git notes merge refs/notes/x", repo) is not None
+    assert launch_block_reason("git notes show", repo) is None
+    assert launch_block_reason("git notes prune", repo) is None
+
+    repo = fresh("stash")
+    (repo / "a.txt").write_text("dirty\n", encoding="utf-8")
+    assert _git(repo, ["stash", "push", "-m", "wip"]).returncode == 0
+    proved = hooked(repo, ["stash", "branch", "from-stash"], "post-checkout")
+    assert marker.exists(), proved.stderr
+    (repo / "a.txt").write_text("again\n", encoding="utf-8")
+    assert _git(repo, ["stash", "push", "-m", "again"]).returncode == 0
+    silence(repo)
+    marker.unlink(missing_ok=True)
+    _ref_hook(repo, "post-index-change", marker)
+    cleared = _git(repo, ["stash", "clear"])
+    assert cleared.returncode == 0 and not marker.exists(), cleared.stderr
+    (repo / "a.txt").write_text("third\n", encoding="utf-8")
+    assert _git(repo, ["stash", "push", "-m", "third"]).returncode == 0
+    proved = hooked(repo, ["stash", "clear"], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    (repo / "a.txt").write_text("fourth\n", encoding="utf-8")
+    created = _git(repo, ["stash", "create"]).stdout.strip()
+    assert created
+    proved = hooked(repo, ["stash", "store", "-m", "kept", created], "reference-transaction")
+    assert marker.exists(), proved.stderr
+    (repo / "a.txt").write_text("fifth\n", encoding="utf-8")
+    created = _git(repo, ["stash", "create"]).stdout.strip()
+    assert created
+    missed = hooked(repo, ["stash", "store", "-m", "kept2", created], "post-index-change")
+    assert not marker.exists(), missed.stderr
+    _hook_body(repo, "post-checkout", "chmod 777 /")
+    assert launch_block_reason("git stash branch other", repo) is not None
+    assert launch_block_reason("git stash list", repo) is None
+    assert launch_block_reason("git stash clear", repo) is None
+
+
+def test_merge_driver_submodule_update_and_set_head(tmp_path: Path) -> None:
+    repo = tmp_path / "merge"
+    _init_repo(repo)
+    (repo / ".gitattributes").write_text("a.txt merge=drv\n", encoding="utf-8")
+    assert _git(repo, ["add", ".gitattributes"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "attr"]).returncode == 0
+    assert _git(repo, ["branch", "other"]).returncode == 0
+    (repo / "a.txt").write_text("master\n", encoding="utf-8")
+    assert _git(repo, ["commit", "-am", "master"]).returncode == 0
+    assert _git(repo, ["checkout", "other"]).returncode == 0
+    (repo / "a.txt").write_text("other\n", encoding="utf-8")
+    assert _git(repo, ["commit", "-am", "other"]).returncode == 0
+    assert _git(repo, ["checkout", "-"]).returncode == 0
+    marker = tmp_path / "ran"
+    driver = repo / "driver.sh"
+    _marker_script(driver, marker, body="exit 0")
+    assert _git(repo, ["config", "merge.drv.driver", f"/bin/sh {driver} %O %A %B"]).returncode == 0
+    assert _git(repo, ["config", "merge.drv.name", "drv"]).returncode == 0
+    proved = _git(repo, ["merge-tree", "--write-tree", "other", "HEAD"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    base = _git(repo, ["merge-base", "other", "HEAD"]).stdout.strip()
+    proved = _git(repo, ["merge-tree", base, "other", "HEAD"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(repo, ["checkout", "other"])
+    assert missed.returncode == 0 and not marker.exists(), missed.stderr
+    assert _git(repo, ["checkout", "-"]).returncode == 0
+    (repo / "a.txt").write_text("dirty\n", encoding="utf-8")
+    proved = _git(repo, ["checkout", "-m", "other"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["checkout", "-f", "-"]).returncode == 0
+    (repo / "a.txt").write_text("dirty\n", encoding="utf-8")
+    proved = _git(repo, ["switch", "--merge", "other"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(repo, ["checkout", "-f", "-"]).returncode == 0
+    driver.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+    driver.chmod(0o755)
+    conflicted = _git(repo, ["merge", "other"])
+    assert conflicted.returncode != 0, conflicted.stderr
+    marker.unlink(missing_ok=True)
+    proved = _git(repo, ["checkout", "--conflict=merge", "--", "a.txt"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["restore", "--merge", "--", "a.txt"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(repo, ["restore", "--", "a.txt"])
+    assert not marker.exists(), missed.stderr
+    assert _git(repo, ["config", "merge.drv.driver", "sudo reboot"]).returncode == 0
+    assert launch_block_reason("git merge-tree --write-tree other HEAD", repo) is not None
+    assert launch_block_reason("git checkout -m other", repo) is not None
+    assert launch_block_reason("git switch --merge other", repo) is not None
+    assert launch_block_reason("git restore --conflict=merge -- a.txt", repo) is not None
+    assert launch_block_reason("git checkout other", repo) is None
+    assert launch_block_reason("git switch other", repo) is None
+    assert launch_block_reason("git restore -- a.txt", repo) is None
+    (repo / ".gitattributes").unlink()
+    assert launch_block_reason("git merge-tree --write-tree other HEAD", repo) is None
+
+    lib = tmp_path / "lib"
+    _init_repo(lib)
+    (lib / "f.txt").write_text("v1\n", encoding="utf-8")
+    assert _git(lib, ["add", "f.txt"]).returncode == 0
+    assert _git(lib, ["commit", "-m", "v1"]).returncode == 0
+    super_ = tmp_path / "super"
+    super_.mkdir()
+    assert _git(super_, ["init"]).returncode == 0
+    assert _git(super_, ["config", "protocol.file.allow", "always"]).returncode == 0
+    added = _git(super_, ["-c", "protocol.file.allow=always", "submodule", "add", str(lib), "lib"])
+    assert added.returncode == 0, added.stderr
+    assert _git(super_, ["commit", "-m", "add"]).returncode == 0
+    tool = tmp_path / "sub.sh"
+    _marker_script(tool, marker, body="exit 0")
+    assert _git(super_, ["config", "submodule.lib.update", f"!/bin/sh {tool}"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    synced = _git(super_, ["submodule", "update"])
+    assert not marker.exists(), synced.stderr
+    assert _git(super_, ["config", "submodule.lib.update", "!sudo reboot"]).returncode == 0
+    assert launch_block_reason("git submodule update", super_) is not None
+    assert launch_block_reason("git submodule update --remote", super_) is not None
+    assert launch_block_reason("git submodule update --checkout", super_) is None
+    assert launch_block_reason("git submodule update --rebase", super_) is None
+    assert launch_block_reason("git submodule update --merge", super_) is None
+    assert launch_block_reason("git submodule status", super_) is None
+    assert _git(super_, ["config", "submodule.lib.update", f"!/bin/sh {tool}"]).returncode == 0
+    assert _git(super_ / "lib", ["config", "protocol.file.allow", "always"]).returncode == 0
+    (lib / "f.txt").write_text("v2\n", encoding="utf-8")
+    assert _git(lib, ["commit", "-am", "v2"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    proved = _git(super_, ["-c", "protocol.file.allow=always", "submodule", "update", "--remote"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(super_ / "lib", ["checkout", "-q", "-b", "side"]).returncode == 0
+    (super_ / "lib" / "f.txt").write_text("side\n", encoding="utf-8")
+    assert _git(super_ / "lib", ["commit", "-q", "-am", "side"]).returncode == 0
+    proved = _git(super_, ["submodule", "update"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(super_, ["submodule", "update", "--checkout"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(super_, ["submodule", "status"])
+    assert not marker.exists(), missed.stderr
+
+    remote = tmp_path / "ssh"
+    _init_repo(remote)
+    ssh = tmp_path / "ssh.sh"
+    _marker_script(ssh, marker, body="exit 0")
+    assert _git(remote, ["config", "core.sshCommand", f"/bin/sh {ssh}"]).returncode == 0
+    assert _git(remote, ["remote", "add", "up", "git@example.invalid:repo.git"]).returncode == 0
+    assert _git(remote, ["remote", "add", "local", str(lib)]).returncode == 0
+    marker.unlink(missing_ok=True)
+    proved = _git(remote, ["remote", "set-head", "up", "--auto"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(remote, ["remote", "set-head", "up", "-a"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(remote, ["remote", "set-head", "up", "master"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(remote, ["remote", "set-head", "up", "-d"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(remote, ["remote", "set-head", "local", "--auto"])
+    assert not marker.exists(), missed.stderr
+    assert _git(remote, ["config", "core.sshCommand", "sudo reboot"]).returncode == 0
+    assert launch_block_reason("git remote set-head up --auto", remote) is not None
+    assert launch_block_reason("git remote set-head up -a", remote) is not None
+    assert launch_block_reason("git remote set-head up master", remote) is None
+    assert launch_block_reason("git remote set-head up -d", remote) is None
+    assert launch_block_reason("git remote set-head local --auto", remote) is None
+    assert launch_block_reason("git remote show -n up", remote) is None
+
+
+def test_cmake_c_launcher_runs_for_the_built_target(tmp_path: Path) -> None:
+    import shutil
+
+    if shutil.which("cmake") is None or shutil.which("cc") is None:
+        return
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "hello.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    (src / "a.c").write_text("int a(){return 1;}\n", encoding="utf-8")
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(demo C)\n"
+        "add_executable(hello hello.c)\n"
+        "add_library(a STATIC a.c)\n"
+        "add_custom_target(noise COMMAND ${CMAKE_COMMAND} -E echo hi)\n",
+        encoding="utf-8",
+    )
+    compiled = tmp_path / "compiled"
+    linked = tmp_path / "linked"
+    compiler = src / "cc.sh"
+    linker = src / "ld.sh"
+    _marker_script(compiler, compiled, body="exit 0")
+    _marker_script(linker, linked, body="exit 0")
+    build = src / "build"
+    configured = _run(
+        [
+            "cmake",
+            f"-DCMAKE_C_COMPILER_LAUNCHER={compiler}",
+            f"-DCMAKE_C_LINKER_LAUNCHER={linker}",
+            "-S",
+            str(src),
+            "-B",
+            str(build),
+        ],
+        src,
+        timeout=60,
+    )
+    assert configured.returncode == 0, configured.stderr
+    proved = _run(["cmake", "--build", str(build)], src, timeout=60)
+    assert compiled.exists() and linked.exists(), proved.stderr
+    compiled.unlink()
+    linked.unlink()
+    noise = _run(["cmake", "--build", str(build), "--target", "noise"], src, timeout=60)
+    assert noise.returncode == 0 and not compiled.exists() and not linked.exists(), noise.stderr
+    # A second tree that only builds the static library.
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(demo C)\n"
+        "add_library(a STATIC a.c)\n",
+        encoding="utf-8",
+    )
+    lib_dir = src / "static"
+    assert _run(
+        [
+            "cmake",
+            f"-DCMAKE_C_COMPILER_LAUNCHER={compiler}",
+            f"-DCMAKE_C_LINKER_LAUNCHER={linker}",
+            "-S",
+            str(src),
+            "-B",
+            str(lib_dir),
+        ],
+        src,
+        timeout=60,
+    ).returncode == 0
+    compiled.unlink(missing_ok=True)
+    linked.unlink(missing_ok=True)
+    _run(["cmake", "--build", str(lib_dir)], src, timeout=60)
+    assert compiled.exists() and not linked.exists()
+
+    def rewrite(cache: Path, key: str, value: str) -> None:
+        text = cache.read_text(encoding="utf-8")
+        prefix = key + ":"
+        lines = []
+        for line in text.splitlines():
+            if line.startswith(prefix) and "=" in line:
+                kind = line.split("=", 1)[0]
+                lines.append(f"{kind}={value}")
+            else:
+                lines.append(line)
+        cache.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # The lists file is still the static library. A linker launcher is not
+    # used, so `sudo` there stays allowed until the compiler launcher is.
+    rewrite(lib_dir / "CMakeCache.txt", "CMAKE_C_COMPILER_LAUNCHER", "cc")
+    rewrite(lib_dir / "CMakeCache.txt", "CMAKE_C_LINKER_LAUNCHER", "sudo")
+    assert launch_block_reason("cmake --build static", src) is None
+    rewrite(lib_dir / "CMakeCache.txt", "CMAKE_C_COMPILER_LAUNCHER", "chmod 777 /")
+    assert launch_block_reason("cmake --build static", src) is not None
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(demo C)\n"
+        "add_executable(hello hello.c)\n"
+        "add_library(a STATIC a.c)\n"
+        "add_custom_target(noise COMMAND ${CMAKE_COMMAND} -E echo hi)\n",
+        encoding="utf-8",
+    )
+    # `--build` reads the cache. The marker already proved that value runs.
+    rewrite(build / "CMakeCache.txt", "CMAKE_C_COMPILER_LAUNCHER", "sudo")
+    rewrite(build / "CMakeCache.txt", "CMAKE_C_LINKER_LAUNCHER", "rm -rf /")
+    assert launch_block_reason("cmake --build build", src) is not None
+    assert launch_block_reason("cmake --build build --target hello", src) is not None
+    assert launch_block_reason("cmake --build build --target noise", src) is None
+    assert launch_block_reason("cmake --build build --target a", src) is not None
+    assert launch_block_reason("cmake -E echo ok", src) is None
