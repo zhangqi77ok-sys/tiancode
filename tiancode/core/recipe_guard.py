@@ -29,7 +29,19 @@ Make runs those functions and recipe lines through `SHELL`. A command-line
 `SHELL` replaces the makefile, including for `$(shell)` while the file is
 read; `make -n` still does not start an ordinary recipe. `CO` does run under
 `-n`, `-q`, and `--question`, because its recipe starts with `+`, and it does
-not run under `-t` or `--touch`. The environment `SHELL` is ignored. When a
+not run under `-t` or `--touch`. A recipe line that itself starts with `+`
+runs under `-n` too. `$(shell)` inside a recipe make expands — including
+under `-n` and `-q`, and including `CFLAGS` or `COMPILE.c` on a built-in
+rule — runs while make prints or decides that recipe. It does not run for a
+target that is already newer than its prerequisites. `make -t` does not
+expand those recipes. The environment `SHELL` is ignored.
+`COMPILE.c`, `LINK.o`, `YACC.y`, `LEX.l`, `LINT.c`, `PREPROCESS.F`,
+`CHECKOUT,v`, and the other recipe macros from GNU make 4.3 replace the
+tool named in the built-in rule when they are set. `OUTPUT_OPTION`,
+`LDLIBS`, `LOADLIBES`, `ARFLAGS`, `MAKEINFO_FLAGS`, and `TEXI2DVI_FLAGS`
+are spliced beside those macros. A bare word there is an argument. A
+`;`, `|`, or `$(shell)` in that value still runs when the macro is
+overridden. When a
 target has no recipe and a built-in source is already in the directory, that
 rule's tool is checked. GNU make 4.3's order is followed: `YACC`, `LEX`,
 `CTANGLE`, then `CC` / `CXX` / `PC` / `FC` / `OBJC` / `AS` / `M2C` for the
@@ -60,6 +72,10 @@ _MAKE_NAMES = ("GNUmakefile", "makefile", "Makefile")
 _JUST_NAMES = ("justfile", "Justfile", ".justfile")
 _MAKE_BINS = frozenset({"make", "gmake", "bmake"})
 _ASSIGN_OP = ("::=", ":=", "?=", "+=", "!=")
+# GNU make accepts dots and commas in variable names (`COMPILE.c`, `CHECKOUT,v`).
+_MAKE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.,]*$")
+_MAKE_REF = re.compile(r"\$\(([A-Za-z_][A-Za-z0-9_.,]*)\)|\$\{([A-Za-z_][A-Za-z0-9_.,]*)\}")
+_SHELL_SPLIT_OPS = re.compile(r"&&|\|\||[;|\n]")
 _MAKE_RECURSE = re.compile(
     r"(?:\$\(\s*MAKE\s*\)|\$\{\s*MAKE\s*\}|\b(?:g?make|bmake)\b)\s+([A-Za-z0-9_./+-]+)"
 )
@@ -418,13 +434,13 @@ def _assignment(line: str) -> Optional[tuple]:
         if slot <= 0:
             continue
         name = stripped[:slot].strip()
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        if _MAKE_NAME.fullmatch(name):
             return name, op, stripped[slot + len(op) :].strip()
     slot = stripped.find("=")
     if slot <= 0:
         return None
     name = stripped[:slot].strip()
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+    if _MAKE_NAME.fullmatch(name):
         return name, "=", stripped[slot + 1 :].strip()
     return None
 
@@ -720,7 +736,8 @@ def _suffix_rule(parsed: _MakeFile, target: str, directory: Path) -> Optional[_R
 
 def _recipe_text(line: str) -> str:
     text = line.strip()
-    while text[:1] in "@+-":
+    # An empty string is a substring of "@+-", so the test has to be on one character.
+    while text and text[0] in "@+-":
         text = text[1:].lstrip()
     return text
 
@@ -869,6 +886,605 @@ _BUILTIN_RULES = (
 )
 
 
+@dataclass(frozen=True)
+class _Macro:
+    """A recipe variable that expands to a tool plus the flags make splices in."""
+
+    name: str
+    tools: tuple
+    flags: tuple
+
+
+# Defaults copied from `make -p -f /dev/null` on GNU make 4.3. A user value
+# replaces that text, so `COMPILE.c=./tool` does not run `CC` or `CFLAGS`.
+_MACRO_DEFAULTS = {
+    "COMPILE.c": "$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c",
+    "COMPILE.cc": "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c",
+    "COMPILE.cpp": "$(COMPILE.cc)",
+    "COMPILE.C": "$(COMPILE.cc)",
+    "COMPILE.f": "$(FC) $(FFLAGS) $(TARGET_ARCH) -c",
+    "COMPILE.F": "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c",
+    "COMPILE.p": "$(PC) $(PFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c",
+    "COMPILE.m": "$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c",
+    "COMPILE.r": "$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -c",
+    "COMPILE.s": "$(AS) $(ASFLAGS) $(TARGET_MACH)",
+    "COMPILE.S": "$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c",
+    "COMPILE.mod": "$(M2C) $(M2FLAGS) $(MODFLAGS) $(TARGET_ARCH)",
+    "COMPILE.def": "$(M2C) $(M2FLAGS) $(DEFFLAGS) $(TARGET_ARCH)",
+    "LINK.o": "$(CC) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.c": "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.cc": "$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.cpp": "$(LINK.cc)",
+    "LINK.C": "$(LINK.cc)",
+    "LINK.f": "$(FC) $(FFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.F": "$(FC) $(FFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.p": "$(PC) $(PFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.m": "$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.r": "$(FC) $(FFLAGS) $(RFLAGS) $(LDFLAGS) $(TARGET_ARCH)",
+    "LINK.s": "$(CC) $(ASFLAGS) $(LDFLAGS) $(TARGET_MACH)",
+    "LINK.S": "$(CC) $(ASFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_MACH)",
+    "PREPROCESS.F": "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -F",
+    "PREPROCESS.r": "$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -F",
+    "PREPROCESS.S": "$(CC) -E $(CPPFLAGS)",
+    "YACC.y": "$(YACC) $(YFLAGS)",
+    "YACC.m": "$(YACC) $(YFLAGS)",
+    "LEX.l": "$(LEX) $(LFLAGS) -t",
+    "LEX.m": "$(LEX) $(LFLAGS) -t",
+    "LINT.c": "$(LINT) $(LINTFLAGS) $(CPPFLAGS) $(TARGET_ARCH)",
+}
+_RULE_MACROS = {
+    (".ln", ".c"): (_Macro("LINT.c", ("LINT",), ("LINTFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".ln", ".y"): (
+        _Macro("YACC.y", ("YACC",), ("YFLAGS",)),
+        _Macro("LINT.c", ("LINT",), ("LINTFLAGS", "CPPFLAGS", "TARGET_ARCH")),
+    ),
+    (".ln", ".l"): (
+        _Macro("LEX.l", ("LEX",), ("LFLAGS",)),
+        _Macro("LINT.c", ("LINT",), ("LINTFLAGS", "CPPFLAGS", "TARGET_ARCH")),
+    ),
+    (".c", ".y"): (_Macro("YACC.y", ("YACC",), ("YFLAGS",)),),
+    (".c", ".l"): (_Macro("LEX.l", ("LEX",), ("LFLAGS",)),),
+    (".f", ".F"): (_Macro("PREPROCESS.F", ("FC",), ("FFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".f", ".r"): (_Macro("PREPROCESS.r", ("FC",), ("FFLAGS", "RFLAGS", "TARGET_ARCH")),),
+    (".m", ".ym"): (_Macro("YACC.m", ("YACC",), ("YFLAGS",)),),
+    (".r", ".l"): (_Macro("LEX.l", ("LEX",), ("LFLAGS",)),),
+    (".o", ".c"): (_Macro("COMPILE.c", ("CC",), ("CFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".o", ".cc"): (_Macro("COMPILE.cc", ("CXX",), ("CXXFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".o", ".C"): (_Macro("COMPILE.C", ("CXX",), ("CXXFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".o", ".cpp"): (_Macro("COMPILE.cpp", ("CXX",), ("CXXFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".o", ".p"): (_Macro("COMPILE.p", ("PC",), ("PFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".o", ".f"): (_Macro("COMPILE.f", ("FC",), ("FFLAGS", "TARGET_ARCH")),),
+    (".o", ".F"): (_Macro("COMPILE.F", ("FC",), ("FFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".o", ".m"): (_Macro("COMPILE.m", ("OBJC",), ("OBJCFLAGS", "CPPFLAGS", "TARGET_ARCH")),),
+    (".o", ".r"): (_Macro("COMPILE.r", ("FC",), ("FFLAGS", "RFLAGS", "TARGET_ARCH")),),
+    (".o", ".s"): (_Macro("COMPILE.s", ("AS",), ("ASFLAGS", "TARGET_MACH")),),
+    (".o", ".S"): (_Macro("COMPILE.S", ("CC",), ("ASFLAGS", "CPPFLAGS", "TARGET_MACH")),),
+    (".o", ".mod"): (_Macro("COMPILE.mod", ("M2C",), ("M2FLAGS", "MODFLAGS", "TARGET_ARCH")),),
+    (".s", ".S"): (_Macro("PREPROCESS.S", ("CC",), ("CPPFLAGS",)),),
+    (".sym", ".def"): (_Macro("COMPILE.def", ("M2C",), ("M2FLAGS", "DEFFLAGS", "TARGET_ARCH")),),
+    ("", ".o"): (_Macro("LINK.o", ("CC",), ("LDFLAGS", "TARGET_ARCH")),),
+    ("", ".c"): (_Macro("LINK.c", ("CC",), ("CFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".cc"): (_Macro("LINK.cc", ("CXX",), ("CXXFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".C"): (_Macro("LINK.C", ("CXX",), ("CXXFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".cpp"): (_Macro("LINK.cpp", ("CXX",), ("CXXFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".p"): (_Macro("LINK.p", ("PC",), ("PFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".f"): (_Macro("LINK.f", ("FC",), ("FFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".F"): (_Macro("LINK.F", ("FC",), ("FFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".m"): (_Macro("LINK.m", ("OBJC",), ("OBJCFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".r"): (_Macro("LINK.r", ("FC",), ("FFLAGS", "RFLAGS", "LDFLAGS", "TARGET_ARCH")),),
+    ("", ".s"): (_Macro("LINK.s", ("CC",), ("ASFLAGS", "LDFLAGS", "TARGET_MACH")),),
+    ("", ".S"): (_Macro("LINK.S", ("CC",), ("ASFLAGS", "CPPFLAGS", "LDFLAGS", "TARGET_MACH")),),
+    ("", ".mod"): (_Macro("COMPILE.mod", ("M2C",), ("M2FLAGS", "MODFLAGS", "TARGET_ARCH")),),
+}
+# Variables that sit beside the macro in the recipe, so overriding the macro
+# does not stop them. `$(LINK.o) $^ $(LOADLIBES) $(LDLIBS)` is the link line.
+_OUTSIDE_FLAGS = {
+    (".o", ".c"): ("OUTPUT_OPTION",),
+    (".o", ".cc"): ("OUTPUT_OPTION",),
+    (".o", ".C"): ("OUTPUT_OPTION",),
+    (".o", ".cpp"): ("OUTPUT_OPTION",),
+    (".o", ".p"): ("OUTPUT_OPTION",),
+    (".o", ".f"): ("OUTPUT_OPTION",),
+    (".o", ".F"): ("OUTPUT_OPTION",),
+    (".o", ".m"): ("OUTPUT_OPTION",),
+    (".o", ".r"): ("OUTPUT_OPTION",),
+    (".f", ".F"): ("OUTPUT_OPTION",),
+    (".f", ".r"): ("OUTPUT_OPTION",),
+    ("", ".o"): ("LOADLIBES", "LDLIBS"),
+    ("", ".c"): ("LOADLIBES", "LDLIBS"),
+    ("", ".cc"): ("LOADLIBES", "LDLIBS"),
+    ("", ".C"): ("LOADLIBES", "LDLIBS"),
+    ("", ".cpp"): ("LOADLIBES", "LDLIBS"),
+    ("", ".p"): ("LOADLIBES", "LDLIBS"),
+    ("", ".f"): ("LOADLIBES", "LDLIBS"),
+    ("", ".F"): ("LOADLIBES", "LDLIBS"),
+    ("", ".m"): ("LOADLIBES", "LDLIBS"),
+    ("", ".r"): ("LOADLIBES", "LDLIBS"),
+    ("", ".s"): ("LOADLIBES", "LDLIBS"),
+    ("", ".S"): ("LOADLIBES", "LDLIBS"),
+    (".info", ".texi"): ("MAKEINFO_FLAGS",),
+    (".info", ".texinfo"): ("MAKEINFO_FLAGS",),
+    (".info", ".txinfo"): ("MAKEINFO_FLAGS",),
+    (".dvi", ".texi"): ("TEXI2DVI_FLAGS",),
+    (".dvi", ".texinfo"): ("TEXI2DVI_FLAGS",),
+    (".dvi", ".txinfo"): ("TEXI2DVI_FLAGS",),
+    ("archive", ""): ("ARFLAGS",),
+}
+
+
+def _make_refs(text: str) -> List[str]:
+    return [left or right for left, right in _MAKE_REF.findall(text)]
+
+
+def _macro_is_set(
+    name: str,
+    command_line: Dict[str, str],
+    variables: Dict[str, str],
+    depth: int = 0,
+) -> bool:
+    """True when a user assignment replaces this macro before the built-in tool."""
+    if depth > 8:
+        return False
+    if _command_value(command_line, variables, name) is not None:
+        return True
+    default = _MACRO_DEFAULTS.get(name, "")
+    return any(
+        ref in _MACRO_DEFAULTS and _macro_is_set(ref, command_line, variables, depth + 1)
+        for ref in _make_refs(default)
+    )
+
+
+def _deep_names(
+    text: str,
+    command_line: Dict[str, str],
+    variables: Dict[str, str],
+    depth: int = 0,
+) -> set:
+    found: set = set()
+    if depth > 8:
+        return found
+    for name in _make_refs(text):
+        found.add(name)
+        user = _command_value(command_line, variables, name)
+        if user is not None:
+            found |= _deep_names(user, command_line, variables, depth + 1)
+        elif name in _MACRO_DEFAULTS:
+            found |= _deep_names(_MACRO_DEFAULTS[name], command_line, variables, depth + 1)
+    return found
+
+
+def _effective_names(
+    name: str,
+    command_line: Dict[str, str],
+    variables: Dict[str, str],
+    depth: int = 0,
+) -> set:
+    """Names the value make would actually expand for this macro still mentions."""
+    if depth > 8:
+        return set()
+    user = _command_value(command_line, variables, name)
+    if user is not None:
+        return _deep_names(user, command_line, variables, depth + 1)
+    found: set = set()
+    for ref in _make_refs(_MACRO_DEFAULTS.get(name, "")):
+        if ref in _MACRO_DEFAULTS:
+            found |= _effective_names(ref, command_line, variables, depth + 1)
+        else:
+            found.add(ref)
+    return found
+
+
+def _active_macro_value(
+    name: str,
+    command_line: Dict[str, str],
+    variables: Dict[str, str],
+    depth: int = 0,
+):
+    """`(label, text)` of the user value that replaces this macro, if one does."""
+    if depth > 8:
+        return None
+    user = _command_value(command_line, variables, name)
+    if user is not None:
+        return name, user
+    if not _macro_is_set(name, command_line, variables, depth):
+        return None
+    for ref in _make_refs(_MACRO_DEFAULTS.get(name, "")):
+        if ref in _MACRO_DEFAULTS:
+            found = _active_macro_value(ref, command_line, variables, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _hidden_tools(key: tuple, command_line: Dict[str, str], variables: Dict[str, str]) -> set:
+    """Tools this rule will not exec because a recipe macro replaced them."""
+    hidden: set = set()
+    for macro in _RULE_MACROS.get(key, ()):
+        if not _macro_is_set(macro.name, command_line, variables):
+            continue
+        reachable = _effective_names(macro.name, command_line, variables)
+        hidden.update(set(macro.tools) - reachable)
+    if key == ("checkout", "CO") and _command_value(command_line, variables, "CHECKOUT,v") is not None:
+        hidden.add("CO")
+    return hidden
+
+
+def _extra_fragments(
+    key: tuple, command_line: Dict[str, str], variables: Dict[str, str]
+) -> List[tuple]:
+    """`(label, text)` make splices into this rule beyond the bare tool name."""
+    found: List[tuple] = []
+    seen: set = set()
+    for macro in _RULE_MACROS.get(key, ()):
+        active = _active_macro_value(macro.name, command_line, variables)
+        if active and active[0] not in seen:
+            seen.add(active[0])
+            found.append(active)
+        refs = _effective_names(macro.name, command_line, variables)
+        for flag in macro.flags:
+            if flag not in refs or flag in seen:
+                continue
+            chosen = _command_value(command_line, variables, flag)
+            if chosen:
+                seen.add(flag)
+                found.append((flag, chosen))
+    for flag in _OUTSIDE_FLAGS.get(key, ()):
+        if flag in seen:
+            continue
+        chosen = _command_value(command_line, variables, flag)
+        if chosen:
+            seen.add(flag)
+            found.append((flag, chosen))
+    if key == ("checkout", "CO"):
+        override = _command_value(command_line, variables, "CHECKOUT,v")
+        if override is not None:
+            found.append(("CHECKOUT,v", override))
+        else:
+            flags = _command_value(command_line, variables, "COFLAGS")
+            if flags:
+                found.append(("COFLAGS", flags))
+    return found
+
+
+def _command_programs(text: str, *, leading: bool = True) -> List[str]:
+    """Program words a shell would exec from this recipe fragment.
+
+    A flag such as `CFLAGS` is spliced into the middle of a command. Its
+    first segment is an argument (`./tool` does not run) unless a `;`, `|`,
+    or newline starts a new command. A recipe macro replaces the command,
+    so its first segment does run. `$(shell)` is always a command.
+    """
+    programs: List[str] = []
+    for index, part in enumerate(_SHELL_SPLIT_OPS.split(text)):
+        if not leading and index == 0:
+            continue
+        word = part.strip()
+        while word and word[0] in "@+-":
+            word = word[1:].lstrip()
+        if not word or word.startswith("#") or word.startswith("$"):
+            continue
+        programs.append(word.split()[0])
+    for body in _shell_bodies(text):
+        programs.extend(_command_programs(body))
+    return programs
+
+
+def _fragment_reason(
+    text: str,
+    directory: Path,
+    root: Path,
+    what: str,
+    *,
+    runs: bool,
+    as_command: bool = True,
+) -> Optional[str]:
+    """Refuse a fragment make will exec, or a `$(shell)` it expands while printing.
+
+    `runs` is false under `-n` for an ordinary recipe: the line is printed,
+    not started, but `$(shell)` inside it still runs. `as_command` is false
+    for a flag spliced into a larger recipe: only a later command and
+    `$(shell)` run, not the flag's first word.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    if runs and _dangerous_recipe(text):
+        return f"make 的 {what} 会执行高危命令，已拒绝执行"
+    bodies = _shell_bodies(text) if not runs else []
+    for body in bodies:
+        if is_dangerous_command(body):
+            return f"make 的 {what} 会在展开时执行高危 $(shell)，已拒绝执行"
+    scan = _command_programs(text, leading=as_command) if runs else []
+    for body in bodies:
+        scan.extend(_command_programs(body))
+    for program in scan:
+        reason = _make_program_reason(program, directory, root, what)
+        if reason:
+            return reason
+    return None
+
+
+def _rule_tools(key: tuple) -> tuple:
+    if key == ("archive", ""):
+        return ("AR",)
+    if key[0] == "checkout":
+        return (key[1],)
+    for target_suffix, source_suffix, variables in _BUILTIN_RULES:
+        if (target_suffix, source_suffix) == key:
+            return variables
+    return ()
+
+
+def _stale_steps(intermediate: str, directory: Path, depth: int = 0) -> List[tuple]:
+    """`(rule key, produced file)` for built-in sources older than what uses them."""
+    if depth > 8 or not intermediate:
+        return []
+    current = _mtime_ns(directory, intermediate)
+    if current is None:
+        return []
+    for target_suffix, source_suffix, _variables in _BUILTIN_RULES:
+        source = _builtin_source(intermediate, target_suffix, source_suffix)
+        if not source or not _prereq_present(directory, source):
+            continue
+        nested = _stale_steps(source, directory, depth + 1)
+        source_time = _mtime_ns(directory, source)
+        if nested or (source_time is not None and source_time > current):
+            return [*nested, ((target_suffix, source_suffix), intermediate)]
+        return []
+    return []
+
+
+def _suffix_steps(target: str, directory: Path) -> List[tuple]:
+    for target_suffix, source_suffix, _variables in _BUILTIN_RULES:
+        source = _builtin_source(target, target_suffix, source_suffix)
+        if source and _prereq_present(directory, source):
+            return [*_stale_steps(source, directory), ((target_suffix, source_suffix), target)]
+    return []
+
+
+def _matched_steps(target: str, directory: Path) -> List[tuple]:
+    """Built-in steps make would run for this target, including a stale source."""
+    member = _archive_member(target)
+    if member:
+        if _prereq_present(directory, member):
+            return [*_stale_steps(member, directory), (("archive", ""), target)]
+        built = _suffix_steps(member, directory)
+        if built:
+            return [*built, (("archive", ""), target)]
+        return []
+    found = _suffix_steps(target, directory)
+    if found:
+        return found
+    programs = _checkout_programs(target, directory)
+    if programs:
+        return [(("checkout", programs[0]), target)]
+    return []
+
+
+def _step_expands(key: tuple, produced: str, directory: Path) -> bool:
+    """True when `-n` still expands this step because make would rebuild it."""
+    if key == ("archive", ""):
+        member = _archive_member(produced)
+        archive = produced[: produced.rfind("(")] if member else ""
+        if not archive or _mtime_ns(directory, archive) is None:
+            return True
+        member_time = _mtime_ns(directory, member)
+        archive_time = _mtime_ns(directory, archive)
+        return (
+            member_time is not None
+            and archive_time is not None
+            and member_time > archive_time
+        )
+    if key[0] == "checkout":
+        return True
+    target_suffix, source_suffix = key
+    source = _builtin_source(produced, target_suffix, source_suffix)
+    if source and _stale_steps(source, directory):
+        return True
+    current = _mtime_ns(directory, produced)
+    if current is None:
+        return True
+    source_time = _mtime_ns(directory, source) if source else None
+    return source_time is not None and source_time > current
+
+
+def _fragment_runs(key: tuple, label: str, text: str, *, runs: bool) -> bool:
+    """Whether the whole fragment is started, not only a `$(shell)` inside it.
+
+    `CHECKOUT,v` runs under `-n` only when the value starts with `+`. The
+    default checkout recipe does, so `COFLAGS` does too. An ordinary flag is
+    only started when the recipe itself is.
+    """
+    if key == ("checkout", "CO") and label == "CHECKOUT,v":
+        return runs or text.lstrip().startswith("+")
+    if key == ("checkout", "CO") and label == "COFLAGS":
+        return True
+    return runs
+
+
+def _builtin_step_reason(
+    key: tuple,
+    produced: str,
+    directory: Path,
+    root: Path,
+    command_line: Dict[str, str],
+    variables: Dict[str, str],
+    *,
+    runs: bool,
+) -> Optional[str]:
+    """Refuse tools and spliced text for one built-in step.
+
+    `runs` is false for `-n` and `-q`. The tool variables are not started
+    then, except `CO`. Fragments are still expanded when this step is out
+    of date, which is when `$(shell)` runs.
+    """
+    if not runs and not _step_expands(key, produced, directory):
+        return None
+    hidden = _hidden_tools(key, command_line, variables)
+    check_tools = runs or key == ("checkout", "CO")
+    if check_tools:
+        for variable in _rule_tools(key):
+            if variable in hidden:
+                continue
+            chosen = _command_value(command_line, variables, variable) or ""
+            reason = _make_program_reason(chosen, directory, root, variable)
+            if reason:
+                return reason
+    if runs:
+        shell = _command_value(command_line, variables, "SHELL") or ""
+        reason = _make_program_reason(shell, directory, root, "SHELL")
+        if reason:
+            return reason
+    for label, text in _extra_fragments(key, command_line, variables):
+        reason = _fragment_reason(
+            text,
+            directory,
+            root,
+            label,
+            runs=_fragment_runs(key, label, text, runs=runs),
+            as_command=label in _MACRO_DEFAULTS or label == "CHECKOUT,v",
+        )
+        if reason:
+            return reason
+    return None
+
+
+def _builtin_target_reason(
+    target: str,
+    directory: Path,
+    root: Path,
+    command_line: Dict[str, str],
+    variables: Dict[str, str],
+    *,
+    runs: bool,
+) -> Optional[str]:
+    for key, produced in _matched_steps(target, directory):
+        reason = _builtin_step_reason(
+            key, produced, directory, root, command_line, variables, runs=runs,
+        )
+        if reason:
+            return reason
+    return None
+
+
+def _line_is_forced(line: str) -> bool:
+    """True when the recipe prefix contains `+`, which runs under `-n`."""
+    text = line.strip()
+    forced = False
+    while text and text[0] in "@+-":
+        forced = forced or text[0] == "+"
+        text = text[1:].lstrip()
+    return forced
+
+
+def _phonies(parsed: _MakeFile) -> set:
+    rule = parsed.rules.get(".PHONY")
+    if rule is None:
+        return set()
+    return set(rule.prereqs)
+
+
+def _would_run_recipe(target: str, prereqs: Sequence[str], directory: Path, phonies: set) -> bool:
+    """True when make would rebuild this target and therefore expand its recipe."""
+    if target in phonies:
+        return True
+    current = _mtime_ns(directory, target)
+    if current is None:
+        return True
+    for prereq in prereqs:
+        if "%" in prereq:
+            continue
+        if prereq in phonies:
+            return True
+        stamp = _mtime_ns(directory, prereq)
+        if stamp is None or stamp > current:
+            return True
+    return False
+
+
+def _builtin_expands(target: str, directory: Path) -> bool:
+    """True when a built-in step for this target is out of date."""
+    return any(
+        _step_expands(key, produced, directory)
+        for key, produced in _matched_steps(target, directory)
+    )
+
+
+def _dry_graph_reason(
+    parsed: _MakeFile,
+    targets: Sequence[str],
+    directory: Path,
+    root: Path,
+    command_line: Dict[str, str],
+) -> Optional[str]:
+    """`$(shell)` and `+` lines `-n` still runs. Ordinary recipe lines stay allowed.
+
+    Make updates prerequisites before the target. An up-to-date recipe is
+    not expanded. A missing target, a newer prerequisite, a `.PHONY` target,
+    or a prerequisite that itself would be rebuilt still is. A built-in
+    whose source is already newer is expanded even when the asked-for file
+    looks current.
+    """
+    phonies = _phonies(parsed)
+    seen: set = set()
+    rebuilt: set = set()
+    steps = 0
+
+    def visit(target: str) -> Optional[str]:
+        nonlocal steps
+        if not target or "%" in target or steps >= 64:
+            return None
+        if target in seen:
+            return None
+        steps += 1
+        seen.add(target)
+        explicit = parsed.rules.get(target)
+        recipe_rule = explicit if _has_recipe(explicit) else _pattern_rule(parsed, target)
+        if recipe_rule is None:
+            recipe_rule = _suffix_rule(parsed, target, directory)
+        rule = explicit or recipe_rule
+        prereqs = [item for item in (rule.prereqs if rule is not None else []) if "%" not in item]
+        for prereq in prereqs:
+            reason = visit(prereq)
+            if reason:
+                return reason
+        child_rebuilt = any(item in rebuilt for item in prereqs)
+        if recipe_rule is None:
+            reason = _builtin_target_reason(
+                target, directory, root, command_line, parsed.variables, runs=False,
+            )
+            if reason:
+                return reason
+            if (
+                child_rebuilt
+                or _builtin_expands(target, directory)
+                or _would_run_recipe(target, prereqs, directory, phonies)
+            ):
+                rebuilt.add(target)
+            return None
+        if not (child_rebuilt or _would_run_recipe(target, prereqs, directory, phonies)):
+            return None
+        rebuilt.add(target)
+        variables = {**parsed.variables, **(rule.local if rule else {}), **recipe_rule.local}
+        for recipe in recipe_rule.recipes:
+            expanded = _expand_make(recipe, variables)
+            reason = _fragment_reason(
+                expanded,
+                directory,
+                root,
+                f"目标 {target}",
+                runs=_line_is_forced(recipe),
+            )
+            if reason:
+                return reason
+        return None
+
+    for target in targets:
+        reason = visit(target)
+        if reason:
+            return reason
+    return None
+
+
 def _archive_member(target: str) -> str:
     """The single member of `lib.a(foo.o)`. Empty when this is not that form.
 
@@ -932,81 +1548,6 @@ def _builtin_source(target: str, target_suffix: str, source_suffix: str) -> str:
     return target + source_suffix
 
 
-def _stale_programs(intermediate: str, directory: Path, depth: int = 0) -> List[str]:
-    """Tools that rebuild `intermediate` before the recipe that uses it.
-
-    Make keeps the first built-in source that is already on disk. That source
-    is rebuilt when it is strictly newer than `intermediate`, or when it is
-    itself out of date the same way. A later source does not run while the
-    earlier file exists and is current. A missing file is not chased: the
-    caller already selected a source that is present.
-    """
-    if depth > 8 or not intermediate:
-        return []
-    current = _mtime_ns(directory, intermediate)
-    if current is None:
-        return []
-    for target_suffix, source_suffix, variables in _BUILTIN_RULES:
-        source = _builtin_source(intermediate, target_suffix, source_suffix)
-        if not source or not _prereq_present(directory, source):
-            continue
-        nested = _stale_programs(source, directory, depth + 1)
-        source_time = _mtime_ns(directory, source)
-        if nested or (source_time is not None and source_time > current):
-            return [*nested, *variables]
-        return []
-    return []
-
-
-def _suffix_programs(target: str, directory: Path) -> List[str]:
-    """Tools for one built-in suffix or link rule whose source is present."""
-    if not target:
-        return []
-    for target_suffix, source_suffix, variables in _BUILTIN_RULES:
-        source = _builtin_source(target, target_suffix, source_suffix)
-        if source and _prereq_present(directory, source):
-            return [*_stale_programs(source, directory), *variables]
-    return []
-
-
-def _builtin_programs(target: str, directory: Path) -> List[str]:
-    """Tools GNU make's built-in rule would run for this target.
-
-    The source has to already be in the working directory. The first matching
-    rule in `_BUILTIN_RULES` wins, which is make 4.3's order. A target named
-    `hello.c` is not a link of `hello.c.c`. `lib.a(foo.o)` runs `AR` when
-    `foo.o` exists, and also the tool that would rebuild that member when it
-    is older than `foo.c` or `foo.cc`. A missing member is built the same way
-    and then archived. `CO` and `GET` apply only when no suffix or link rule
-    matched. An `echo` recipe named `all` does not consult them.
-    """
-    member = _archive_member(target)
-    if member:
-        if _prereq_present(directory, member):
-            return [*_stale_programs(member, directory), "AR"]
-        built = _suffix_programs(member, directory)
-        if built:
-            return [*built, "AR"]
-        return []
-    found = _suffix_programs(target, directory)
-    if found:
-        return found
-    return _checkout_programs(target, directory)
-
-
-def _dry_co_programs(target: str, directory: Path) -> List[str]:
-    """`CO` still runs under `-n` and `-q`. Other built-ins do not.
-
-    `-t` is not this case: touch mode replaces the recipe.
-    """
-    if _archive_member(target) or _suffix_programs(target, directory):
-        return []
-    found = _checkout_programs(target, directory)
-    if found == ["CO"]:
-        return found
-    return []
-
-
 def _check_make_targets(
     parsed: _MakeFile,
     targets: Sequence[str],
@@ -1029,22 +1570,7 @@ def _check_make_targets(
     if not run_recipes:
         if touch:
             return None
-        for target in targets:
-            if not target:
-                continue
-            explicit = parsed.rules.get(target)
-            if (
-                _has_recipe(explicit)
-                or _pattern_rule(parsed, target) is not None
-                or _suffix_rule(parsed, target, directory) is not None
-            ):
-                continue
-            for variable in _dry_co_programs(target, directory):
-                chosen = _command_value(command_line, parsed.variables, variable) or ""
-                reason = _make_program_reason(chosen, directory, root, variable)
-                if reason:
-                    return reason
-        return None
+        return _dry_graph_reason(parsed, targets, directory, root, command_line)
     pending = [target for target in targets if target]
     seen: set = set()
     steps = 0
@@ -1060,15 +1586,11 @@ def _check_make_targets(
             recipe_rule = _suffix_rule(parsed, target, directory)
         rule = explicit or recipe_rule
         if rule is None:
-            for variable in _builtin_programs(target, directory):
-                chosen = _command_value(command_line, parsed.variables, variable) or ""
-                reason = _make_program_reason(chosen, directory, root, variable)
-                if reason:
-                    return reason
-                shell = _command_value(command_line, parsed.variables, "SHELL") or ""
-                reason = _make_program_reason(shell, directory, root, "SHELL")
-                if reason:
-                    return reason
+            reason = _builtin_target_reason(
+                target, directory, root, command_line, parsed.variables, runs=True,
+            )
+            if reason:
+                return reason
             continue
         if recipe_rule is not None:
             variables = {**parsed.variables, **rule.local, **recipe_rule.local}
@@ -1077,6 +1599,11 @@ def _check_make_targets(
                 expanded = _expand_make(recipe, variables)
                 if _dangerous_recipe(expanded):
                     return f"Makefile 目标 {target} 的配方含高危命令，已拒绝执行"
+                reason = _fragment_reason(
+                    expanded, directory, root, f"目标 {target}", runs=True,
+                )
+                if reason:
+                    return reason
                 if _recipe_text(expanded):
                     runs_shell = True
                 for match in _MAKE_RECURSE.finditer(expanded):
@@ -1221,7 +1748,7 @@ def _command_assignment(word: str) -> Optional[tuple]:
         if slot <= 0:
             continue
         name = word[:slot]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        if _MAKE_NAME.fullmatch(name):
             return name, op, word[slot + len(op) :]
     return None
 

@@ -1036,3 +1036,199 @@ def test_make_checkout_runs_co_even_on_dry_run(tmp_path: Path) -> None:
     assert not marker.exists(), missed.stderr
     assert recipe_block_reason("make CO=sudo sub/gone", tmp_path) is None
 
+
+def test_make_recipe_macros_flags_and_dry_run_shell(tmp_path: Path) -> None:
+    """A recipe macro replaces the tool. A flag runs a later command or $(shell).
+
+    `-n` still expands `$(shell)` when that recipe would run, including a
+    stale prerequisite of an up-to-date parent. It does not start an ordinary
+    recipe line, and it does not expand a target that is already current.
+    """
+    marker = tmp_path / "ran"
+    other = tmp_path / "other"
+    tool = tmp_path / "tool.sh"
+    spare = tmp_path / "spare.sh"
+    _tool(tool, marker)
+    _tool(spare, other)
+    (tmp_path / "Makefile").write_text("all:\n\t@echo hi\n", encoding="utf-8")
+    (tmp_path / "hello.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+
+    proved = _run_make(tmp_path, "make -s COMPILE.c=./tool.sh hello.o")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _run_make(tmp_path, "make -n COMPILE.c=./tool.sh hello.o")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make 'COMPILE.c=sudo' hello.o", tmp_path) is not None
+    assert recipe_block_reason("make -n 'COMPILE.c=sudo' hello.o", tmp_path) is None
+    assert recipe_block_reason("make 'COMPILE.c=./spare.sh' CC=sudo hello.o", tmp_path) is None
+    assert recipe_block_reason("make 'COMPILE.c=' CC=sudo hello.o", tmp_path) is None
+    (tmp_path / "hello.o").unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -s 'COMPILE.c=$(CC)' CC=./tool.sh hello.o")
+    assert marker.exists(), proved.stderr
+    assert recipe_block_reason("make 'COMPILE.c=$(CC)' CC=sudo hello.o", tmp_path) is not None
+    marker.unlink()
+    (tmp_path / "hello.o").unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -s COMPILE.c=./spare.sh 'OUTPUT_OPTION=; ./tool.sh' hello.o")
+    assert marker.exists() and other.exists(), proved.stderr
+    other.unlink()
+    marker.unlink()
+    (tmp_path / "hello.o").unlink(missing_ok=True)
+    missed = _run_make(tmp_path, "make -s COMPILE.c=./spare.sh OUTPUT_OPTION=./tool.sh hello.o")
+    assert other.exists() and not marker.exists(), missed.stderr
+    assert recipe_block_reason(
+        "make 'COMPILE.c=./spare.sh' 'OUTPUT_OPTION=; sudo reboot' hello.o", tmp_path,
+    ) is not None
+    tool.write_text("#!/bin/sh\nrm -rf /\n", encoding="utf-8")
+    assert recipe_block_reason("make COMPILE.c=./tool.sh hello.o", tmp_path) is not None
+    _tool(tool, marker)
+
+    (tmp_path / "hello.o").unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -s 'CFLAGS=; ./tool.sh' hello.o")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (tmp_path / "hello.o").unlink(missing_ok=True)
+    missed = _run_make(tmp_path, "make -n 'CFLAGS=; ./tool.sh' hello.o")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make 'CFLAGS=; sudo reboot' hello.o", tmp_path) is not None
+    assert recipe_block_reason("make -n 'CFLAGS=; sudo reboot' hello.o", tmp_path) is None
+    tool.write_text("#!/bin/sh\nchmod 777 /\n", encoding="utf-8")
+    assert recipe_block_reason("make CFLAGS=./tool.sh hello.o", tmp_path) is None
+    _tool(tool, marker)
+    (tmp_path / "hello.o").unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -n 'CFLAGS=$(shell ./tool.sh)' hello.o")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert recipe_block_reason("make -n 'CFLAGS=$(shell sudo reboot)' hello.o", tmp_path) is not None
+    assert recipe_block_reason("make -q 'CFLAGS=$(shell sudo reboot)' hello.o", tmp_path) is not None
+    missed = _run_make(tmp_path, "make -t 'CFLAGS=$(shell ./tool.sh)' hello.o")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make -t 'CFLAGS=$(shell sudo reboot)' hello.o", tmp_path) is None
+    origin = 1_700_000_000_000_000_000
+    (tmp_path / "hello.o").write_text("obj\n", encoding="utf-8")
+    os.utime(tmp_path / "hello.c", ns=(origin, origin))
+    os.utime(tmp_path / "hello.o", ns=(origin + 5_000_000_000, origin + 5_000_000_000))
+    missed = _run_make(tmp_path, "make -n 'CFLAGS=$(shell ./tool.sh)' hello.o")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make -n 'CFLAGS=$(shell sudo reboot)' hello.o", tmp_path) is None
+    os.utime(tmp_path / "hello.c", ns=(origin + 9_000_000_000, origin + 9_000_000_000))
+    proved = _run_make(tmp_path, "make -n 'CFLAGS=$(shell ./tool.sh)' hello.o")
+    assert marker.exists(), proved.stderr
+    assert recipe_block_reason("make -n 'CFLAGS=$(shell chmod 777 /)' hello.o", tmp_path) is not None
+    # A real build still refuses the tool when the object is already newer.
+    assert recipe_block_reason("make CC=sudo hello.o", tmp_path) is not None
+    (tmp_path / "hello.o").unlink()
+
+    (tmp_path / "hello.c").unlink()
+    (tmp_path / "hello.o").write_text("obj\n", encoding="utf-8")
+    proved = _run_make(tmp_path, "make -s LINK.o=./tool.sh 'LDLIBS=; ./spare.sh' hello")
+    assert marker.exists() and other.exists(), proved.stderr
+    marker.unlink()
+    other.unlink()
+    (tmp_path / "hello").unlink(missing_ok=True)
+    missed = _run_make(tmp_path, "make -s LINK.o=./tool.sh LDLIBS=./spare.sh hello")
+    assert marker.exists() and not other.exists(), missed.stderr
+    assert recipe_block_reason("make 'LINK.o=sudo' hello", tmp_path) is not None
+    assert recipe_block_reason("make 'LDLIBS=; rm -rf /' hello", tmp_path) is not None
+    assert recipe_block_reason("make LDLIBS=./spare.sh hello", tmp_path) is None
+    (tmp_path / "hello.o").unlink()
+
+    (tmp_path / "foo.y").write_text("%%\n%%\n", encoding="utf-8")
+    proved = _run_make(tmp_path, "make -s YACC.y=./tool.sh YACC=./spare.sh foo.c")
+    assert marker.exists() and not other.exists(), proved.stderr
+    assert recipe_block_reason("make 'YACC.y=sudo' foo.c", tmp_path) is not None
+    assert recipe_block_reason("make 'YACC.y=./tool.sh' YACC=sudo foo.c", tmp_path) is None
+    (tmp_path / "foo.y").unlink()
+    (tmp_path / "foo.c").unlink(missing_ok=True)
+
+    (tmp_path / "foo.texi").write_text("@setfilename foo.info\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    other.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -s MAKEINFO=./spare.sh 'MAKEINFO_FLAGS=; ./tool.sh' foo.info")
+    assert marker.exists() and other.exists(), proved.stderr
+    assert recipe_block_reason("make 'MAKEINFO_FLAGS=; chmod 777 /' foo.info", tmp_path) is not None
+    (tmp_path / "foo.texi").unlink()
+    (tmp_path / "foo.dvi").unlink(missing_ok=True)
+    (tmp_path / "foo.texi").write_text("@setfilename foo.info\n", encoding="utf-8")
+    marker.unlink()
+    proved = _run_make(tmp_path, "make -s TEXI2DVI=true 'TEXI2DVI_FLAGS=; ./tool.sh' foo.dvi")
+    assert marker.exists(), proved.stderr
+    assert recipe_block_reason("make 'TEXI2DVI_FLAGS=; sudo reboot' foo.dvi", tmp_path) is not None
+    (tmp_path / "foo.texi").unlink()
+
+    (tmp_path / "blob,v").write_text("x\n", encoding="utf-8")
+    (tmp_path / "blob").unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -n 'CHECKOUT,v=+./tool.sh' blob")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (tmp_path / "blob").unlink(missing_ok=True)
+    missed = _run_make(tmp_path, "make -n CHECKOUT,v=./tool.sh blob")
+    assert not marker.exists(), missed.stderr
+    assert recipe_block_reason("make -n 'CHECKOUT,v=+sudo' blob", tmp_path) is not None
+    assert recipe_block_reason("make -n 'CHECKOUT,v=sudo' blob", tmp_path) is None
+    assert recipe_block_reason("make -n CO=sudo blob", tmp_path) is not None
+    assert recipe_block_reason("make 'CHECKOUT,v=./tool.sh' CO=sudo blob", tmp_path) is None
+    (tmp_path / "blob").unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -n 'COFLAGS=; ./tool.sh' blob")
+    assert marker.exists(), proved.stderr
+    assert recipe_block_reason("make -n 'COFLAGS=; rm -rf /' blob", tmp_path) is not None
+
+    (tmp_path / "Makefile").write_text(
+        "all: mid\n\t@echo parent\nmid: src\n\t$(shell touch ran)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src").write_text("s\n", encoding="utf-8")
+    (tmp_path / "mid").write_text("m\n", encoding="utf-8")
+    (tmp_path / "all").write_text("a\n", encoding="utf-8")
+    os.utime(tmp_path / "mid", ns=(origin, origin))
+    os.utime(tmp_path / "all", ns=(origin + 5_000_000_000, origin + 5_000_000_000))
+    os.utime(tmp_path / "src", ns=(origin + 9_000_000_000, origin + 9_000_000_000))
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -n all")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text(
+        "all: mid\n\t@echo parent\nmid: src\n\t$(shell sudo reboot)\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n all", tmp_path) is not None
+    os.utime(tmp_path / "src", ns=(origin, origin))
+    os.utime(tmp_path / "mid", ns=(origin + 9_000_000_000, origin + 9_000_000_000))
+    (tmp_path / "Makefile").write_text(
+        "all: mid\n\t@echo parent\nmid: src\n\t$(shell touch ran)\n",
+        encoding="utf-8",
+    )
+    marker.unlink(missing_ok=True)
+    missed = _run_make(tmp_path, "make -n all")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "Makefile").write_text(
+        "all: mid\n\t@echo parent\nmid: src\n\t$(shell sudo reboot)\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n all", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        ".PHONY: mid\nall: mid\n\t@echo parent\nmid:\n\t$(shell touch ran)\n",
+        encoding="utf-8",
+    )
+    marker.unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -n all")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text(
+        ".PHONY: mid\nall: mid\n\t@echo parent\nmid:\n\t$(shell chmod 777 /)\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n all", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "all:\n\t+touch ran\n",
+        encoding="utf-8",
+    )
+    marker.unlink(missing_ok=True)
+    (tmp_path / "all").unlink(missing_ok=True)
+    proved = _run_make(tmp_path, "make -n all")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text("all:\n\t+sudo reboot\n", encoding="utf-8")
+    (tmp_path / "all").unlink(missing_ok=True)
+    assert recipe_block_reason("make -n all", tmp_path) is not None
+    (tmp_path / "Makefile").write_text("all:\n\tsudo reboot\n", encoding="utf-8")
+    assert recipe_block_reason("make -n all", tmp_path) is None
+
