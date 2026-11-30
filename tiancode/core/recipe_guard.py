@@ -35,9 +35,8 @@ tested only when no earlier branch matched. `vpath`, `load`, `-load`, and
 recursive variable, a bare `export`, `.EXPORT_ALL_VARIABLES`, and a
 command-line `X=$(shell ...)` run when a recipe actually starts, including
 a `+` line under `make -n`, and not when the target is current or the run
-is only `-n`, `-q`, or `-t`. GNU make 4.3 also exports a `private` variable
-when `.EXPORT_ALL_VARIABLES` or a bare `export` is set. Make 4.4 does not.
-An explicit `export` still exports that variable on both. A prerequisite
+is only `-n`, `-q`, or `-t`. GNU make 4.3 also exports a `private` variable, including one that
+says `export private`. Make 4.4 never exports a `private` variable. A prerequisite
 that is not on disk is not chased,
 except one archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
 runs `AR` when that source is already present. A source that is already on
@@ -1981,10 +1980,10 @@ def _second_expands_every_rule() -> bool:
 
 
 def _export_all_includes_private() -> bool:
-    """GNU make 4.3 exports `private` names under `.EXPORT_ALL_VARIABLES`.
+    """GNU make 4.3 exports a `private` variable, even after `export private`.
 
-    Make 4.4 leaves them out. An unknown make is treated as 4.3, so the shell
-    is refused where a make that still exports it would run the command.
+    Make 4.4 never exports a `private` name. An unknown make is treated as
+    4.3, so the shell is refused where a make that still exports it would run.
     """
     version = _gnu_make_version()
     if version is None:
@@ -2088,18 +2087,20 @@ def _exported_names(
             names.update(rule.local)
         if extra is not None:
             names.update(extra.local)
-        # Make 4.4 does not export `private` through export-all. An explicit
-        # `export` below still does, and a command-line assignment does too.
-        if not _export_all_includes_private():
-            names -= parsed.private
-            for item in (rule, extra):
-                if item is not None:
-                    names -= item.private
     names.update(parsed.command_line)
     names.update(parsed.exported)
     for item in (rule, extra):
         if item is not None:
             names.update(item.exported)
+    # Make 4.4 never exports `private`, even when the line also says `export`.
+    # A command-line assignment is not private and still wins.
+    if not _export_all_includes_private():
+        hidden = set(parsed.private)
+        for item in (rule, extra):
+            if item is not None:
+                hidden.update(item.private)
+        hidden -= set(parsed.command_line)
+        names -= hidden
     names -= parsed.unexported
     for item in (rule, extra):
         if item is not None:

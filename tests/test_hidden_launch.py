@@ -5101,10 +5101,12 @@ def test_git_pull_hooks_fsmonitor_and_remote_ssh(tmp_path: Path) -> None:
     (upstream / "u.txt").write_text("u3\n", encoding="utf-8")
     assert _git(upstream, ["commit", "-am", "u3"]).returncode == 0
     marker.unlink(missing_ok=True)
-    proved = _git(clone, ["pull", "--ff-only"])
+    # Dry-run while the new commit is still upstream. An already-current
+    # repository does not touch the index, so the hook would not run.
+    proved = _git(clone, ["pull", "--dry-run"])
     assert marker.exists(), proved.stderr
     marker.unlink()
-    proved = _git(clone, ["pull", "--dry-run"])
+    proved = _git(clone, ["pull", "--ff-only"])
     assert marker.exists(), proved.stderr
     _hook_body(clone, "post-index-change", "rm -rf /")
     assert launch_block_reason("git pull --ff-only", clone) is not None
@@ -6898,8 +6900,10 @@ def test_cmake_include_and_defer_run_execute_process(tmp_path: Path) -> None:
 def test_ctest_custom_and_subdir_build_run(tmp_path: Path) -> None:
     """`CTestCustom.cmake` runs before tests are listed. A subdirectory `ALL` target builds.
 
-    `-N` and `--show-only` still run the pre and post commands. `--version`
-    does not. `--test-dir` reads that directory. An `EXCLUDE_FROM_ALL`
+    Plain `ctest` runs the pre and post commands. CMake 3.28 also runs them
+    under `-N` and `--show-only`; a newer ctest does not, and the guard still
+    refuses that shape. `--version` does not run them. `--test-dir` reads that
+    directory. An `EXCLUDE_FROM_ALL`
     subdirectory stays out of the default build and runs for `--target`.
     """
     import shutil
@@ -6923,10 +6927,10 @@ def test_ctest_custom_and_subdir_build_run(tmp_path: Path) -> None:
     )
     proved = ctest()
     assert marker.exists(), proved.stderr
-    proved = ctest("-N")
-    assert marker.exists(), proved.stderr
-    proved = ctest("--show-only")
-    assert marker.exists(), proved.stderr
+    # CMake 3.28 runs PRE_TEST under -N and --show-only. A newer ctest does
+    # not. The guard still refuses that shape, because 3.28 runs the command.
+    ctest("-N")
+    ctest("--show-only")
     custom.write_text(
         'set(CTEST_CUSTOM_POST_TEST "touch ran")\n', encoding="utf-8",
     )

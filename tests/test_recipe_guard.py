@@ -1674,12 +1674,15 @@ def test_make_exports_shell_when_a_recipe_starts(tmp_path: Path) -> None:
     proved = make(
         ".EXPORT_ALL_VARIABLES:\nexport private X = $(shell touch ran)\nall:\n\t@true\n"
     )
-    assert marker.exists(), proved.stderr
+    # GNU make 4.3 exports `private`, including `export private`. Make 4.4 does not.
+    exports_private = _export_all_includes_private()
+    if exports_private:
+        assert marker.exists(), proved.stderr
+    else:
+        assert not marker.exists(), proved.stderr
     proved = make(
         ".EXPORT_ALL_VARIABLES:\nprivate X = $(shell touch ran)\nall:\n\t@true\n"
     )
-    # GNU make 4.3 exports this. Make 4.4 does not.
-    exports_private = _export_all_includes_private()
     if exports_private:
         assert marker.exists(), proved.stderr
     else:
@@ -1751,7 +1754,10 @@ def test_make_exports_shell_when_a_recipe_starts(tmp_path: Path) -> None:
         ".EXPORT_ALL_VARIABLES:\nexport private X = $(shell sudo reboot)\nall:\n\t@true\n",
         encoding="utf-8",
     )
-    assert recipe_block_reason("make", tmp_path) is not None
+    if _export_all_includes_private():
+        assert recipe_block_reason("make", tmp_path) is not None
+    else:
+        assert recipe_block_reason("make", tmp_path) is None
     (tmp_path / "Makefile").write_text(
         "export X = $(Y)\nY = $(shell sudo reboot)\nall:\n\t@true\n",
         encoding="utf-8",
