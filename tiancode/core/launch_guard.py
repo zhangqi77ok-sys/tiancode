@@ -26,7 +26,11 @@ CMake `--build` custom command, and a C compiler or linker launcher in
 the CMake cache are read the same way. Configuring a C or C++
 project also runs `CC` / `CXX` or `CMAKE_<LANG>_COMPILER`, and
 `cmake --build` runs the compiler recorded in the cache when that
-language is compiled. A symlink is not followed.
+language is compiled. `git help <topic>` runs `man.<tool>.cmd` or
+`man.man.path`, and `git bugreport` runs `GIT_EDITOR` or else `EDITOR`.
+`cargo build` / `check` / `test` / `run` / `doc` / `rustc` run `build.rs`.
+npm and pnpm apply `.npmrc` `node-options` when a script actually starts
+`node`. `gcc -specs` `*linker` runs when gcc is linking. A symlink is not followed.
 This is not a language parser, and it does not start the tool to ask it.
 """
 
@@ -71,6 +75,9 @@ _CARGO_LINK = frozenset({"build", "test", "run", "bench", "install", "rustc"})
 _CARGO_RUSTC = frozenset({"build", "check", "test", "run", "rustc"})
 # The workspace wrapper also wraps the rustc `cargo doc` invokes.
 _CARGO_WORKSPACE = frozenset({"build", "check", "test", "run", "doc", "rustc"})
+# These run `build.rs` or `[package] build`. `metadata`, `clean`, and `fmt` do not.
+# `clippy` was not proved on a fresh tree, so it is not in this set.
+_CARGO_BUILD_SCRIPT = frozenset({"build", "check", "test", "run", "doc", "rustc"})
 _CARGO_VALUES = frozenset({
     "--config", "--manifest-path", "--target-dir", "--color", "-Z", "--message-format",
     "--target", "--features", "--profile", "-j", "--jobs", "--out-dir", "--artifact-dir",
@@ -198,7 +205,12 @@ def _reason_for(
     if program in {"ssh", "scp", "sftp"}:
         return _ssh_reason(words, cwd, root)
     if program in {"npm", "pnpm", "yarn"}:
-        return _script_shell_reason(program, words, assignments, cwd, root, parent)
+        reason = _script_shell_reason(program, words, assignments, cwd, root, parent)
+        if reason:
+            return reason
+        if program in {"npm", "pnpm"}:
+            return _node_options_reason(program, words, cwd, root)
+        return None
     if program in {"ansible", "ansible-playbook", "ansible-inventory"}:
         return _ansible_reason(program, words, assignments, cwd, root, parent)
     if program == "tar":
@@ -238,6 +250,7 @@ def _git_reason(
     from tiancode.tools.hidden_exec import (
         _expand_git_alias,
         _git_subcommand,
+        _help_man_path,
         commands_git_will_run,
         effective_git_config,
     )
@@ -292,6 +305,11 @@ def _git_reason(
     ):
         if is_dangerous_command(extra):
             return "git 的配置会执行高危命令，已拒绝执行"
+    man_path = _help_man_path(use, config)
+    if man_path:
+        reason = _program_text_reason(man_path, cwd, root, "git help 的 man 程序")
+        if reason:
+            return reason
     if include_errors and sub and sub not in {"version", "help"}:
         return include_errors[0]
     ambient, _ambient_helpers, ambient_error = _git_layered_config(None, assignments, parent)
@@ -4037,6 +4055,103 @@ def _cargo_reason(
             reason = _cargo_value_reason(program, cwd, root, "rustdoc", allow_outside=True)
             if reason:
                 return reason
+    return _cargo_build_script_reason(words, cwd, root)
+
+
+def _rust_string_literals(text: str) -> List[str]:
+    """Ordinary `"..."` literals, skipping `//` and `/* */` comments.
+
+    This is not a Rust parser. A raw string and a concatenated value are left
+    alone. The build script that was proved used a normal string.
+    """
+    found: List[str] = []
+    index = 0
+    limit = len(text)
+    while index < limit:
+        if text.startswith("//", index):
+            newline = text.find("\n", index)
+            index = limit if newline < 0 else newline + 1
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            index = limit if end < 0 else end + 2
+            continue
+        if text[index] != '"':
+            index += 1
+            continue
+        index += 1
+        buf: List[str] = []
+        while index < limit:
+            char = text[index]
+            if char == "\\" and index + 1 < limit:
+                buf.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                index += 1
+                break
+            buf.append(char)
+            index += 1
+        found.append("".join(buf))
+    return found
+
+
+def _cargo_build_script_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+    """Refuse a dangerous string in the build script these subcommands run.
+
+    `[package] build = false` skips it. A string path replaces `build.rs`.
+    A missing default file is not an error. `cargo metadata` does not get here
+    as a build-script subcommand.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+
+    sub, manifest = _cargo_subcommand(words)
+    if sub not in _CARGO_BUILD_SCRIPT:
+        return None
+    if any(word in {"--help", "-h", "--version", "-V"} for word in words[1:]):
+        return None
+    if manifest:
+        manifest_path = _resolve(cwd, manifest)
+        if manifest_path.is_symlink() or not _within(root, manifest_path):
+            return "Cargo 清单越出工作区或是符号链接，已拒绝执行"
+        base = manifest_path.parent
+    else:
+        manifest_path = cwd / "Cargo.toml"
+        base = cwd
+    text, err = _read_trusted(manifest_path)
+    if err == "link":
+        return "Cargo 清单是符号链接，已拒绝执行"
+    if err or not text:
+        return None
+    data = _toml(text)
+    package = data.get("package") if isinstance(data, dict) else None
+    if not isinstance(package, dict):
+        return None
+    if "build" in package:
+        chosen = package.get("build")
+        if chosen is False:
+            return None
+        if not isinstance(chosen, str) or not chosen.strip():
+            return None
+        script = _resolve(base, chosen.strip())
+    else:
+        script = base / "build.rs"
+        if not script.exists() and not script.is_symlink():
+            return None
+    if script.is_symlink():
+        return "Cargo 构建脚本是符号链接，已拒绝执行"
+    if not _within(root, script):
+        return "Cargo 构建脚本越出工作区，已拒绝执行"
+    body, err = _read_trusted(script)
+    if err == "link":
+        return "Cargo 构建脚本是符号链接，已拒绝执行"
+    if err == "too-large":
+        return "Cargo 构建脚本过大，无法确认，已拒绝执行"
+    if err or body is None:
+        return "Cargo 构建脚本无法作为普通文件读取，已拒绝执行"
+    for literal in _rust_string_literals(body):
+        if literal and is_dangerous_command(literal):
+            return "Cargo 构建脚本会执行高危命令，已拒绝执行"
     return None
 
 
@@ -5128,6 +5243,66 @@ def _last_attached(words: Sequence[str], name: str) -> Optional[str]:
     return found
 
 
+def _specs_linker_program(text: str) -> str:
+    """The last `*linker` program in a gcc specs file.
+
+    A token that contains `%` is spec syntax, not a program. `*cc1` is an
+    extra filename for cc1 and is not executed.
+    """
+    current = ""
+    chunks: List[str] = []
+    chosen = ""
+
+    def finish() -> None:
+        nonlocal chosen, chunks
+        if current == "linker":
+            body = " ".join(chunks).strip()
+            tokens = body.split()
+            # The whole spec line is the linker command. `rm` alone is not
+            # dangerous; `rm -rf /` is. A `%` token is spec syntax.
+            if tokens and "%" not in tokens[0]:
+                chosen = body
+        chunks = []
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("*") and ":" in stripped:
+            finish()
+            name, _sep, rest = stripped[1:].partition(":")
+            current = name.strip().lower()
+            chunks = [rest] if rest.strip() else []
+            continue
+        if current:
+            chunks.append(line)
+    finish()
+    return chosen
+
+
+def _gcc_specs_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+    """Refuse `*linker` from `-specs` when gcc or g++ will link.
+
+    `gcc -c` does not run it. A query (`--version`) does not either. The last
+    specs file that names a linker wins. Clang does not use this path.
+    """
+    query, mode, _prefixes, has_input = _compiler_scan(words)
+    if query or not has_input or mode != "link":
+        return None
+    chosen = ""
+    for raw in _flag_values(words, "-specs"):
+        path = _resolve(cwd, raw)
+        text, err = _read_command_file(path, root, "gcc 的 specs")
+        if err:
+            return err
+        if not text:
+            continue
+        program = _specs_linker_program(text)
+        if program:
+            chosen = program
+    if not chosen:
+        return None
+    return _program_text_reason(chosen, cwd, root, "gcc 的 specs 链接器")
+
+
 def _compiler_launch_reason(
     kind: str,
     words: Sequence[str],
@@ -5176,7 +5351,7 @@ def _compiler_launch_reason(
     if prefix:
         return prefix
     if kind != "clang":
-        return None
+        return _gcc_specs_reason(expanded, cwd, root)
     query, mode, _prefixes, has_input = _compiler_scan(expanded)
     if query or not has_input or mode != "link":
         return None
@@ -5366,6 +5541,149 @@ def _script_shell_reason(
     if chosen is None:
         return None
     return _program_text_reason(chosen, base, root, "包管理器的 script-shell")
+
+
+def _npmrc_node_options(text: str) -> str:
+    """The last `node-options` value. An absent key is an empty string."""
+    found = ""
+    seen = False
+    for raw in text.splitlines():
+        line = _strip_hash_comment(raw).strip()
+        if not line or line.startswith(";"):
+            continue
+        name, sep, value = line.partition("=")
+        if sep and name.strip().lower() == "node-options":
+            seen = True
+            found = _unquote_config(value)
+    return found if seen else ""
+
+
+def _running_script_bodies(base: Path, names: Sequence[str]) -> Tuple[List[str], Optional[str]]:
+    """Bodies of the package.json scripts this invocation will start."""
+    text, err = _read_trusted(base / "package.json")
+    if err == "link":
+        return [], "package.json 是符号链接，已拒绝执行"
+    if err:
+        return [], "package.json 无法作为普通文件读取，已拒绝执行"
+    if text is None:
+        return [], None
+    try:
+        import json
+
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return [], None
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if not isinstance(scripts, dict):
+        return [], None
+    selected = list(names)
+    if (
+        len(names) == 3
+        and names[0] == f"pre{names[1]}"
+        and names[2] == f"post{names[1]}"
+    ):
+        if not _script_present(scripts, names[1]):
+            return [], None
+    found: List[str] = []
+    for name in selected:
+        body = scripts.get(name)
+        if isinstance(body, str) and body.strip():
+            found.append(body)
+    return found, None
+
+
+def _body_invokes_node(body: str) -> bool:
+    """True when a command word is `node` or `nodejs`, not a mention of the name."""
+    from tiancode.tools.execution import (
+        _peel_prefixes,
+        _pipe_parts,
+        _quote_aware_segments,
+        _split_words,
+        _unquote_shell_word,
+    )
+
+    for segment in _quote_aware_segments(body):
+        for part in _pipe_parts(segment):
+            peeled = _peel_prefixes(_split_words(part.strip()))
+            if peeled is None:
+                continue
+            _assignments, command = peeled
+            if not command:
+                continue
+            name = Path(_unquote_shell_word(command[0])).name
+            if name in {"node", "nodejs"}:
+                return True
+    return False
+
+
+def _node_option_modules(value: str) -> List[str]:
+    """Paths named by `--require` or `--import` in a node-options string."""
+    from tiancode.tools.execution import _NODE_LOAD
+
+    found: List[str] = []
+    for match in _NODE_LOAD.finditer(value):
+        target = match.group(3).strip().strip("'\"")
+        if target:
+            found.append(target)
+    return found
+
+
+def _node_options_reason(
+    program: str, words: Sequence[str], cwd: Path, root: Path
+) -> Optional[str]:
+    """Refuse `--require` / `--import` when a script that runs is `node`.
+
+    npm's `--node-options` replaces the project `.npmrc`. pnpm was proved for
+    the file only. Yarn 1 does not apply `node-options`. A script of `true`
+    does not load the module, so a dangerous file stays allowed.
+    """
+    from tiancode.tools.command_scan import executed_literals
+    from tiancode.tools.execution import _parse_package_scripts, is_dangerous_command
+
+    if program not in {"npm", "pnpm"}:
+        return None
+    parsed = _parse_package_scripts(" ".join(words))
+    if parsed is None:
+        return None
+    prefix, unscoped, names = parsed
+    if unscoped or not names or names == ["*"]:
+        return None
+    if prefix == "":
+        return "包脚本命令的 --prefix/--cwd 无法确认仍在工作区内，已拒绝执行"
+    base = cwd if prefix is None else _resolve(cwd, prefix)
+    if not _within(root, base):
+        return "包脚本命令的 --prefix/--cwd 越出工作区，已拒绝执行"
+    bodies, err = _running_script_bodies(base, names)
+    if err:
+        return err
+    if not any(_body_invokes_node(body) for body in bodies):
+        return None
+    chosen: Optional[str] = None
+    if program == "npm":
+        cli = _flag_values(words, "--node-options")
+        if cli:
+            chosen = cli[-1]
+    if chosen is None:
+        text, file_err = _read_trusted(base / ".npmrc")
+        if file_err == "link":
+            return "包管理器的 .npmrc 是符号链接，已拒绝执行"
+        if file_err:
+            return "包管理器的 .npmrc 无法作为普通文件读取，已拒绝执行"
+        if text:
+            chosen = _npmrc_node_options(text)
+    if not chosen:
+        return None
+    for raw in _node_option_modules(chosen):
+        path = _resolve(base, raw)
+        module, read_err = _read_command_file(path, root, "node-options 加载的文件")
+        if read_err:
+            return read_err
+        if not module:
+            continue
+        for piece in executed_literals("node", module):
+            if is_dangerous_command(piece):
+                return "包脚本的 node-options 会执行高危命令，已拒绝执行"
+    return None
 
 
 _ANSIBLE_VALUES = frozenset({
