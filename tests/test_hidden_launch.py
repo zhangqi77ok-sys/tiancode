@@ -6629,8 +6629,8 @@ def test_ctest_script_runs_execute_process(tmp_path: Path) -> None:
     `include()` of a workspace file runs too, including double quotes. A
     single-quoted name is looked up with the quotes still in it, so it does
     not load that file.     `-N` does not run `add_test`, but it still runs `-S`. `--show-only` skips
-    `add_test` and still runs `-S`, before or after the flag. `--script=file`
-    did not run.
+    `add_test` and still runs `-S`, before or after the flag. CMake 3.28
+    ignores `--script=file`. A newer ctest runs it, so that form is refused.
     """
     import shutil
 
@@ -6673,8 +6673,10 @@ def test_ctest_script_runs_execute_process(tmp_path: Path) -> None:
     missed = _run(["ctest", "-S", "s.cmake"], tmp_path)
     assert not marker.exists(), missed.stderr
     script.write_text(body(f"touch {marker}"), encoding="utf-8")
-    missed = _run(["ctest", "--script=s.cmake"], tmp_path)
-    assert not marker.exists(), missed.stderr
+    _run(["ctest", "--script=s.cmake"], tmp_path)
+    # CMake 3.28 does not run the attached form. Newer ctest does, and the
+    # guard refuses it either way. Drop the marker so the next case starts clean.
+    marker.unlink(missing_ok=True)
     proved = _run(["ctest", "-N", "-S", "s.cmake"], tmp_path)
     assert marker.exists(), proved.stderr
     marker.unlink()
@@ -6690,6 +6692,7 @@ def test_ctest_script_runs_execute_process(tmp_path: Path) -> None:
     script.write_text(body("sudo reboot"), encoding="utf-8")
     _blocked("ctest -S s.cmake", tmp_path)
     _blocked("ctest -N -S s.cmake", tmp_path)
+    assert launch_block_reason("ctest --script=s.cmake", tmp_path) is not None
     script.write_text(body("rm -rf /"), encoding="utf-8")
     assert launch_block_reason("ctest --script s.cmake", tmp_path) is not None
     script.write_text("include(other.cmake)\n", encoding="utf-8")

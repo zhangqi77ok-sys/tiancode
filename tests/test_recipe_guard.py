@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tiancode.core.recipe_guard import recipe_block_reason
+from tiancode.core.recipe_guard import _second_expands_every_rule, recipe_block_reason
 from tiancode.tools.execution import execute_shell_command
 
 
@@ -1355,7 +1355,12 @@ def test_make_read_time_shell_and_second_expansion(tmp_path: Path) -> None:
     proved = make(
         ".SECONDEXPANSION:\nall:\n\t@true\nother: $$(shell touch ran)\n", "all",
     )
-    assert marker.exists(), proved.stderr
+    # GNU make 4.3 second-expands this unused rule. Make 4.4 does not.
+    expands_unused = _second_expands_every_rule()
+    if expands_unused:
+        assert marker.exists(), proved.stderr
+    else:
+        assert not marker.exists(), proved.stderr
     proved = make(
         ".SECONDEXPANSION:\nall: $$(CMD)\n\t@true\nCMD = $(shell touch ran)\n",
     )
@@ -1384,6 +1389,14 @@ def test_make_read_time_shell_and_second_expansion(tmp_path: Path) -> None:
         "all: $(FOO)\n\t@true\nFOO = $(shell chmod 777 /)\n", encoding="utf-8",
     )
     assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        ".SECONDEXPANSION:\nall:\n\t@true\nother: $$(shell sudo reboot)\n",
+        encoding="utf-8",
+    )
+    if expands_unused:
+        assert recipe_block_reason("make all", tmp_path) is not None
+    else:
+        assert recipe_block_reason("make all", tmp_path) is None
     (tmp_path / "Makefile").write_text("all:\n\tsudo reboot\n", encoding="utf-8")
     assert recipe_block_reason("make -n", tmp_path) is None
 

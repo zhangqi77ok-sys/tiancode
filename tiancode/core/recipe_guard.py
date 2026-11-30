@@ -21,8 +21,9 @@ so `make -n` still runs it even when the pattern is not the goal. Functions
 that expand their arguments do too, including `$(wildcard)`, `$(info)`,
 `$(origin)`, `$(value)`, and `$(subst)`. `$(if)`, `$(and)`, and `$(or)`
 expand only the branch that is selected. `.SECONDEXPANSION` before a rule
-expands its prerequisites again after every makefile is read, including an
-explicit rule this goal never builds and including `make -n`. A pattern's
+expands its prerequisites again after every makefile is read. GNU make 4.3
+does that for an explicit rule this goal never builds. Make 4.4 only does it
+for a target it is about to update, including `make -n`. A pattern's
 second expansion runs when that pattern is selected, and also when make
 remakes the makefile itself (`Makefile.o` and the other built-in sources).
 `$$(shell)` on a pattern that matches neither does not run. A prerequisite
@@ -70,10 +71,12 @@ preprocess runs `CC` first. `.S` to `.o` uses `CC`, not `CPP`.
 from __future__ import annotations
 
 import configparser
+import functools
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 _MAX_TEXT = 512_000
@@ -652,7 +655,9 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 # dollar. The second pass is below, and only for a match.
                 pattern = any("%" in target for target in targets)
                 expanded = _expand_read(prereq_text, parsed, pending)
-                if parsed.second_on and not pattern:
+                # Make 4.3 second-expands every explicit rule. Make 4.4 only
+                # expands a target it is about to update; those stay on the rule.
+                if parsed.second_on and not pattern and _second_expands_every_rule():
                     parsed.second_texts.append(expanded)
                 if ".SUFFIXES" in targets:
                     # Empty prerequisites clear the list, including the defaults.
@@ -661,7 +666,7 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 for target in targets:
                     item = parsed.rules.setdefault(target, _Rule())
                     item.prereqs = prereqs
-                    if pattern and parsed.second_on:
+                    if parsed.second_on:
                         item.prereq_text = expanded
                         item.second = True
                     if inline.strip():
@@ -1687,6 +1692,33 @@ def _expand_deferred_shells(parsed: _MakeFile) -> None:
         _parse_make_lines(pending, parsed)
 
 
+@functools.lru_cache(maxsize=1)
+def _gnu_make_version() -> Optional[Tuple[int, int]]:
+    """`(major, minor)` from `make --version`, or None when it is not GNU make."""
+    try:
+        out = subprocess.run(
+            ["make", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.match(r"GNU Make (\d+)\.(\d+)", (out.stdout or "").split("\n", 1)[0])
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _second_expands_every_rule() -> bool:
+    """GNU make 4.3 second-expands rules the goal never builds. 4.4 does not."""
+    version = _gnu_make_version()
+    if version is None:
+        return True
+    return version < (4, 4)
+
+
 def _second_pattern(parsed: _MakeFile, target: str) -> None:
     """One more expansion of a pattern that make matches.
 
@@ -1723,6 +1755,32 @@ def _note_used_patterns(parsed: _MakeFile, targets: Sequence[str]) -> None:
         _second_pattern(parsed, target)
 
 
+def _note_considered_explicit(parsed: _MakeFile, targets: Sequence[str]) -> None:
+    """Second expansion of explicit rules make 4.4 will actually update.
+
+    The goal, its prerequisites, and the makefile being rebuilt count. A rule
+    that none of those names is left alone: 4.4 does not expand it.
+    """
+    pending = [target for target in targets if target]
+    seen: set = set()
+    steps = 0
+    while pending and steps < 64:
+        steps += 1
+        target = pending.pop(0)
+        if not target or target in seen or "%" in target or "$" in target:
+            continue
+        seen.add(target)
+        rule = parsed.rules.get(target)
+        if rule is None:
+            continue
+        if rule.second and rule.prereq_text:
+            _expand_read(rule.prereq_text, parsed, [])
+            rule.second = False
+        pending.extend(
+            item for item in rule.prereqs if item and "%" not in item and "$" not in item
+        )
+
+
 def _note_makefile_patterns(parsed: _MakeFile) -> None:
     """Second expansion while make tries to rebuild the makefile.
 
@@ -1750,6 +1808,8 @@ def _check_make_targets(
 
     _note_makefile_patterns(parsed)
     _note_used_patterns(parsed, targets)
+    if not _second_expands_every_rule():
+        _note_considered_explicit(parsed, [*parsed.make_names, *targets])
     for used, body in parsed.immediate_shells:
         if is_dangerous_command(body):
             return "Makefile 在读取时会执行高危 $(shell)，已拒绝执行"

@@ -5940,13 +5940,20 @@ def _ctest_dashboard_scripts(words: Sequence[str]) -> List[str]:
     """Script paths `-S` and `--script` will run.
 
     `--show-only` does not cancel the script, before or after `-S`.
-    `ctest -S file,src` uses the file before the comma. `--script=file` and a
-    glued `-Sfile` did not run anything.
+    `ctest -S file,src` uses the file before the comma. CMake 3.28 ignores
+    `--script=file`. A newer ctest runs that attached form, so it is read.
+    A glued `-Sfile` did not run anything.
     """
     scripts: List[str] = []
     index = 1
     while index < len(words):
         word = words[index]
+        if word.startswith("--script="):
+            raw = word.split("=", 1)[1].split(",", 1)[0].strip().strip("'\"")
+            if raw:
+                scripts.append(raw)
+            index += 1
+            continue
         if word in {"-S", "--script"} and index + 1 < len(words):
             raw = words[index + 1].split(",", 1)[0].strip().strip("'\"")
             if raw:
