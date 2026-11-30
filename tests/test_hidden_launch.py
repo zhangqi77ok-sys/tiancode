@@ -1887,7 +1887,9 @@ def test_worktree_diff_hash_textconv_and_ext_diff(tmp_path: Path) -> None:
     assert launch_block_reason("git blame --no-textconv a.txt", repo) is None
     assert launch_block_reason("git grep --textconv needle", repo) is not None
     assert launch_block_reason("git grep needle", repo) is None
-    assert launch_block_reason("git whatchanged -p -1", repo) is None
+    assert launch_block_reason("git whatchanged -p -1", repo) is not None
+    assert launch_block_reason("git whatchanged -1", repo) is None
+    assert launch_block_reason("git format-patch -1 --stdout", repo) is None
     _git(repo, ["config", "--unset", "diff.mine.textconv"])
 
     external = repo / "ext.sh"
@@ -2165,3 +2167,384 @@ def test_am_three_way_and_stash_apply_run_merge_driver(tmp_path: Path) -> None:
     _git(am, ["am", "--abort"])
     proved = _git(am, ["am", "-3", str(patch)])
     assert marker.exists(), proved.stderr
+
+
+def test_proxy_pager_helpers_and_more_filters(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    marker = tmp_path / "ran"
+    assert _git(repo, ["init"]).returncode == 0
+    (repo / "file.txt").write_text("hello\n", encoding="utf-8")
+    assert _git(repo, ["add", "file.txt"]).returncode == 0
+    assert _git(repo, ["commit", "-m", "init"]).returncode == 0
+
+    proved = _git(repo, ["grep", f"-Otouch {marker}", "hello"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["grep", f"--open-files-in-pager=touch {marker}", "hello"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(repo, ["grep", f"-Otouch {marker}", "no-such-needle"])
+    assert not marker.exists(), missed.stderr
+    _blocked(f"git grep -O'sudo reboot' hello", repo)
+    _blocked("git grep --open-files-in-pager='rm -rf /' hello", repo)
+    _blocked("git grep -nO'chmod 777 /' hello", repo)
+    echoed = execute_shell_command("git grep hello", work_dir=repo, timeout=5)
+    assert echoed.exit_code != 126
+
+    watch = f"touch {marker}"
+    for args in (
+        ["-c", f"core.fsmonitor={watch}", "update-index", "--refresh"],
+        ["-c", f"core.fsmonitor={watch}", "diff-files"],
+        ["-c", f"core.fsmonitor={watch}", "diff-index", "HEAD"],
+        ["-c", f"core.fsmonitor={watch}", "grep", "hello"],
+        ["-c", f"core.fsmonitor={watch}", "blame", "file.txt"],
+        ["-c", f"core.fsmonitor={watch}", "annotate", "file.txt"],
+        ["-c", f"core.fsmonitor={watch}", "checkout-index", "-f", "--", "file.txt"],
+        ["-c", f"core.fsmonitor={watch}", "mv", "file.txt", "moved.txt"],
+        ["-c", f"core.fsmonitor={watch}", "mv", "moved.txt", "file.txt"],
+        ["-c", f"core.fsmonitor={watch}", "rm", "-f", "file.txt"],
+    ):
+        marker.unlink(missing_ok=True)
+        proved = _git(repo, args)
+        assert marker.exists(), (args, proved.stderr)
+    assert _git(repo, ["checkout", "HEAD", "--", "file.txt"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    missed = _git(repo, ["-c", f"core.fsmonitor={watch}", "show", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["-c", f"core.fsmonitor={watch}", "log", "-1"])
+    assert not marker.exists(), missed.stderr
+    _blocked("git -c core.fsmonitor=sudo grep hello", repo)
+    _blocked("git -c core.fsmonitor='rm -rf /' blame file.txt", repo)
+    _blocked("git -c core.fsmonitor='chmod 777 /' update-index --refresh", repo)
+    assert launch_block_reason("git -c core.fsmonitor=sudo show HEAD", repo) is None
+    assert launch_block_reason("git -c core.fsmonitor=sudo log -1", repo) is None
+
+    (repo / "file.txt").write_text("hello\nchanged\n", encoding="utf-8")
+    edit_env = {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "TERM": "dumb",
+    }
+    proved = _run(
+        ["git", "-c", "color.ui=always", "-c", f"interactive.diffFilter=touch {marker}", "add", "-p"],
+        repo,
+        edit_env,
+        stdin="q\n",
+    )
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _run(
+        ["git", "-c", "color.ui=always", "-c", f"interactive.diffFilter=touch {marker}", "commit", "--patch", "-m", "x"],
+        repo,
+        edit_env,
+        stdin="q\n",
+    )
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _run(
+        ["git", "-c", "color.ui=never", "-c", f"interactive.diffFilter=touch {marker}", "add", "-p"],
+        repo,
+        edit_env,
+        stdin="q\n",
+    )
+    assert not marker.exists(), missed.stderr
+    missed = _run(
+        ["git", "-c", "color.ui=always", "-c", f"interactive.diffFilter=touch {marker}", "add", "file.txt"],
+        repo,
+        edit_env,
+    )
+    assert not marker.exists(), missed.stderr
+    _blocked("git -c color.ui=always -c interactive.diffFilter='sudo reboot' add -p", repo)
+    _blocked("git -c color.ui=always -c interactive.diffFilter='chmod 777 /' commit -p -m m", repo)
+    assert launch_block_reason("git -c color.ui=never -c interactive.diffFilter=sudo add -p", repo) is None
+    assert launch_block_reason("git -c color.ui=always -c interactive.diffFilter=sudo add file.txt", repo) is None
+
+    proved = _git(repo, ["ls-remote", "git@127.0.0.1:nope.git"], GIT_SSH_COMMAND=f"touch {marker}")
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(
+        repo,
+        ["archive", "--remote=ssh://127.0.0.1/nope.git", "HEAD"],
+        GIT_SSH_COMMAND=f"touch {marker}",
+    )
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(repo, ["status"], GIT_SSH_COMMAND=f"touch {marker}")
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["archive", "--format=tar", "HEAD"], GIT_SSH_COMMAND=f"touch {marker}")
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["archive", f"--remote={repo}", "HEAD"], GIT_SSH_COMMAND=f"touch {marker}")
+    assert not marker.exists(), missed.stderr
+    ssh = tmp_path / "ssh.sh"
+    ssh.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+    ssh.chmod(0o755)
+    proved = _git(repo, ["ls-remote", "ssh://127.0.0.1/nope.git"], GIT_SSH=str(ssh))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(
+        repo,
+        ["ls-remote", "ssh://127.0.0.1/nope.git"],
+        GIT_SSH=str(ssh),
+        GIT_SSH_COMMAND="true",
+    )
+    assert not marker.exists(), missed.stderr
+    _blocked("GIT_SSH_COMMAND='sudo reboot' git ls-remote git@127.0.0.1:nope.git", repo)
+    _blocked("GIT_SSH_COMMAND='rm -rf /' git archive --remote=git@127.0.0.1:nope.git HEAD", repo)
+    _blocked("GIT_SSH=sudo git fetch-pack git@127.0.0.1:nope.git", repo)
+    assert launch_block_reason("GIT_SSH_COMMAND=sudo git status", repo) is None
+    assert launch_block_reason("GIT_SSH_COMMAND=sudo git archive --format=tar HEAD", repo) is None
+    assert launch_block_reason(
+        "GIT_SSH_COMMAND=true git -c core.sshCommand='sudo reboot' ls-remote git@127.0.0.1:nope.git",
+        repo,
+    ) is None
+
+    proxy = tmp_path / "proxy.sh"
+    proxy.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+    proxy.chmod(0o755)
+    proved = _git(repo, ["-c", f"core.gitProxy={proxy}", "ls-remote", "git://127.0.0.1/nope.git"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["fetch", "git://127.0.0.1/nope.git"], GIT_PROXY_COMMAND=str(proxy))
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(
+        repo,
+        ["-c", f"core.gitProxy={proxy} for 0.0.1", "ls-remote", "git://127.0.0.1/nope.git"],
+    )
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(
+        repo,
+        ["-c", f"core.gitProxy={proxy} for example.com", "ls-remote", "git://127.0.0.1/nope.git"],
+    )
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["-c", f"core.gitProxy={proxy}", "ls-remote", "."])
+    assert not marker.exists(), missed.stderr
+    missed = _git(
+        repo,
+        ["-c", f"core.gitProxy={proxy}", "ls-remote", "git://127.0.0.1/nope.git"],
+        GIT_PROXY_COMMAND="",
+    )
+    assert not marker.exists(), missed.stderr
+    _blocked("git -c core.gitProxy=sudo ls-remote git://example.com/a.git", repo)
+    _blocked("GIT_PROXY_COMMAND=/usr/bin/sudo git clone git://example.com/a.git dest", repo)
+    assert launch_block_reason("git -c core.gitProxy=sudo status", repo) is None
+    assert launch_block_reason("git -c core.gitProxy=sudo ls-remote .", repo) is None
+    assert launch_block_reason(
+        "git -c core.gitProxy='sudo for example.com' ls-remote git://127.0.0.1/a.git", repo
+    ) is None
+    assert launch_block_reason(
+        "git -c core.gitProxy='rm -rf /' ls-remote git://example.com/a.git", repo
+    ) is None
+
+    assert _git(repo, ["config", "gpg.format", "ssh"]).returncode == 0
+    assert _git(repo, ["config", "gpg.ssh.defaultKeyCommand", f"touch {marker}"]).returncode == 0
+    proved = _git(repo, ["commit", "--allow-empty", "-S", "-m", "signed"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["-c", "commit.gpgsign=true", "commit", "--allow-empty", "-m", "signed2"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(repo, ["tag", "-s", "-m", "t", "v1"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(
+        repo,
+        ["-c", "user.signingkey=abc", "-c", "gpg.ssh.program=true", "commit", "--allow-empty", "-S", "-m", "keyed"],
+    )
+    assert not marker.exists(), missed.stderr
+    missed = _git(repo, ["commit", "--allow-empty", "-m", "plain"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(
+        repo,
+        ["-c", "gpg.format=openpgp", "-c", "gpg.program=true", "commit", "--allow-empty", "-S", "-m", "pgp"],
+    )
+    assert not marker.exists(), missed.stderr
+    _blocked(
+        "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='sudo reboot' commit -S -m m",
+        repo,
+    )
+    _blocked(
+        "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand='rm -rf /' tag -s -m t v2",
+        repo,
+    )
+    assert launch_block_reason(
+        "git -c gpg.format=ssh -c user.signingkey=abc -c gpg.ssh.defaultKeyCommand=sudo commit -S -m m",
+        repo,
+    ) is None
+    assert launch_block_reason(
+        "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand=sudo commit -m m", repo
+    ) is None
+    _git(repo, ["config", "--unset", "gpg.format"])
+    _git(repo, ["config", "--unset", "gpg.ssh.defaultKeyCommand"])
+
+    bare = tmp_path / "bare.git"
+    assert _git(repo, ["init", "--bare", str(bare)]).returncode == 0
+    branch = _git(repo, ["branch", "--show-current"]).stdout.strip()
+    assert _git(repo, ["remote", "add", "origin", str(bare)]).returncode == 0
+    assert _git(repo, ["push", "origin", f"HEAD:refs/heads/{branch}"]).returncode == 0
+    client = tmp_path / "client"
+    assert _git(repo, ["clone", str(bare), str(client)]).returncode == 0
+    helper = tmp_path / "upload.sh"
+    helper.write_text(
+        f"#!/bin/sh\ntouch {marker}\nexec git-upload-pack \"$@\"\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    assert _git(client, ["config", "remote.origin.uploadpack", str(helper)]).returncode == 0
+    proved = _git(client, ["fetch", "origin"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["fetch"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["pull", "origin"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["ls-remote", "origin"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["ls-remote"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(client, ["fetch", str(bare)])
+    assert not marker.exists(), missed.stderr
+    assert _git(client, ["config", "remote.origin.uploadpack", f"touch {marker}"]).returncode == 0
+    proved = _git(client, ["fetch", "origin"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(client, ["config", "remote.origin.url", "ssh://127.0.0.1:1/nope.git"]).returncode == 0
+    missed = _git(client, ["fetch", "origin"])
+    assert not marker.exists(), missed.stderr
+    assert _git(client, ["config", "remote.origin.url", str(bare)]).returncode == 0
+    assert _git(client, ["config", "remote.origin.uploadpack", "sudo reboot"]).returncode == 0
+    assert launch_block_reason("git fetch origin", client) is not None
+    assert launch_block_reason("git pull", client) is not None
+    assert launch_block_reason("git ls-remote", client) is not None
+    assert launch_block_reason("git fetch " + str(bare), client) is None
+    assert launch_block_reason("git status", client) is None
+    _blocked("git fetch --upload-pack='chmod 777 /' " + str(bare), client)
+    assert _git(client, ["config", "--unset", "remote.origin.uploadpack"]).returncode == 0
+
+    recv = tmp_path / "recv.sh"
+    recv.write_text(
+        f"#!/bin/sh\ntouch {marker}\nexec git-receive-pack \"$@\"\n",
+        encoding="utf-8",
+    )
+    recv.chmod(0o755)
+    assert _git(client, ["config", "remote.origin.receivepack", str(recv)]).returncode == 0
+    (client / "z.txt").write_text("z\n", encoding="utf-8")
+    assert _git(client, ["add", "z.txt"]).returncode == 0
+    assert _git(client, ["commit", "-m", "z"]).returncode == 0
+    proved = _git(client, ["push", "origin", f"HEAD:refs/heads/{branch}"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(client, ["push", "--dry-run", "origin"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(client, ["config", "remote.origin.receivepack", f"touch {marker}"]).returncode == 0
+    proved = _git(client, ["push", "origin"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    assert _git(client, ["config", "remote.origin.url", "ssh://127.0.0.1:1/nope.git"]).returncode == 0
+    missed = _git(client, ["push", "origin"])
+    assert not marker.exists(), missed.stderr
+    assert _git(client, ["config", "remote.origin.url", str(bare)]).returncode == 0
+    assert _git(client, ["config", "remote.origin.receivepack", "sudo reboot"]).returncode == 0
+    assert launch_block_reason("git push origin", client) is not None
+    assert launch_block_reason("git push --dry-run", client) is not None
+    assert launch_block_reason("git push git@127.0.0.1:nope.git", client) is None
+    _blocked("git push --receive-pack='rm -rf /' " + str(bare), client)
+
+    filtered = tmp_path / "filtered"
+    filtered.mkdir()
+    assert _git(filtered, ["init"]).returncode == 0
+    (filtered / "file.txt").write_text("hello\n", encoding="utf-8")
+    assert _git(filtered, ["add", "file.txt"]).returncode == 0
+    assert _git(filtered, ["commit", "-m", "init"]).returncode == 0
+    smudge = filtered / "smudge.sh"
+    _marker_script(smudge, marker)
+    assert _git(filtered, ["config", "filter.f.clean", "cat"]).returncode == 0
+    assert _git(filtered, ["config", "filter.f.smudge", str(smudge)]).returncode == 0
+    (filtered / ".gitattributes").write_text("*.txt filter=f\n", encoding="utf-8")
+    assert _git(filtered, ["add", ".gitattributes"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    assert _git(filtered, ["commit", "-m", "attr"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    proved = _git(filtered, ["cat-file", "--filters", "HEAD:file.txt"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(filtered, ["cat-file", "-p", "HEAD:file.txt"])
+    assert not marker.exists(), missed.stderr
+    missed = _run(
+        ["git", "cat-file", "--batch", "--filters"],
+        filtered,
+        {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        },
+        stdin="HEAD:file.txt\n",
+    )
+    assert not marker.exists(), missed.stderr
+    _git(filtered, ["config", "filter.f.smudge", "sudo reboot"])
+    assert launch_block_reason("git cat-file --filters HEAD:file.txt", filtered) is not None
+    assert launch_block_reason("git cat-file -p HEAD:file.txt", filtered) is None
+    assert launch_block_reason("git cat-file --batch --filters", filtered) is None
+    _git(filtered, ["config", "filter.f.smudge", "cat"])
+
+    text = filtered / "text.sh"
+    _marker_script(text, marker, body="cat")
+    assert _git(filtered, ["config", "diff.mine.textconv", str(text)]).returncode == 0
+    (filtered / ".gitattributes").write_text("*.txt diff=mine\n", encoding="utf-8")
+    proved = _git(filtered, ["cat-file", "--textconv", "HEAD:file.txt"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    (filtered / "file.txt").write_text("hello\nnext\n", encoding="utf-8")
+    assert _git(filtered, ["commit", "-am", "next"]).returncode == 0
+    marker.unlink(missing_ok=True)
+    proved = _git(filtered, ["whatchanged", "-p", "-1"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(filtered, ["whatchanged", "-1"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(filtered, ["format-patch", "-1", "--stdout"])
+    assert not marker.exists(), missed.stderr
+    (filtered / "file.txt").write_text("hello\nchanged\n", encoding="utf-8")
+    proved = _git(filtered, ["diff-index", "-p", "--textconv", "HEAD"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(filtered, ["diff-index", "--textconv", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(filtered, ["diff-index", "-p", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(filtered, ["diff-files", "--textconv"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(filtered, ["diff-files", "-p"])
+    assert not marker.exists(), missed.stderr
+    proved = _git(filtered, ["diff-files", "-p", "--textconv"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    proved = _git(filtered, ["diff-tree", "-p", "--textconv", "HEAD"])
+    assert marker.exists(), proved.stderr
+    marker.unlink()
+    missed = _git(filtered, ["diff-tree", "-p", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    missed = _git(filtered, ["diff-tree", "--textconv", "HEAD"])
+    assert not marker.exists(), missed.stderr
+    _git(filtered, ["config", "diff.mine.textconv", "sudo reboot"])
+    assert launch_block_reason("git cat-file --textconv HEAD:file.txt", filtered) is not None
+    assert launch_block_reason("git whatchanged -p -1", filtered) is not None
+    assert launch_block_reason("git whatchanged -1", filtered) is None
+    assert launch_block_reason("git format-patch -1 --stdout", filtered) is None
+    assert launch_block_reason("git diff-index -p --textconv HEAD", filtered) is not None
+    assert launch_block_reason("git diff-index -p HEAD", filtered) is None
+    assert launch_block_reason("git diff-files --textconv", filtered) is None
+    assert launch_block_reason("git diff-files -p", filtered) is None
+    assert launch_block_reason("git diff-files -p --textconv", filtered) is not None
+    assert launch_block_reason("git diff-tree -p --textconv HEAD", filtered) is not None
+    assert launch_block_reason("git diff-tree -p HEAD", filtered) is None
