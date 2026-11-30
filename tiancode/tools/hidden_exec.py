@@ -310,7 +310,7 @@ def _commands_of(
             found.extend(_sftp_server(command))
         return found, False
     if program == "tar":
-        return _tar_commands(command), False
+        return _tar_commands(command, assignments), False
     if program == "zip":
         return _zip_commands(command), False
     if program in {"gcc", "g++"} or program.endswith("-gcc") or program.endswith("-g++"):
@@ -1718,13 +1718,28 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
         # either way.
         return True
     if sub == "notes":
-        return _notes_verb(args) in {"add", "append"}
+        # `remove` and `copy` write a notes ref. `prune` and `show` do not.
+        return _notes_verb(args) in {"add", "append", "remove", "copy"}
     if sub == "stash":
         return _stash_verb(args) in {"push", "pop", "drop", "apply"}
+    if sub == "cherry-pick":
+        # `-n` does not update a ref. `--abort` was proved not to.
+        if _flag_present(args, frozenset({"--abort", "--quit"})):
+            return False
+        return not _commit_is_suppressed(args)
+    if sub == "revert":
+        # `-n` still runs the hook. `--abort` does not.
+        return not _flag_present(args, frozenset({"--abort", "--quit"}))
+    if sub == "am":
+        return not _flag_present(args, frozenset({"--abort", "--quit"}))
+    if sub == "replace":
+        return _replace_updates(args)
     return False
 
 
-def source_hook_names(words: Sequence[str]) -> List[str]:
+def source_hook_names(
+    words: Sequence[str], config: Optional[Dict[str, str]] = None
+) -> List[str]:
     """Hook files in this repository that this git command can execute.
 
     `post-index-change` runs when the index is written. `pull` runs
@@ -1733,23 +1748,33 @@ def source_hook_names(words: Sequence[str]) -> List[str]:
     also runs `post-rewrite`. `reference-transaction` runs for the ref
     updates listed in `_runs_reference_transaction`, not for a read-only
     `status` or `log`. `bisect start` and `bisect reset` run `post-checkout`.
-    `git hook run <name>` runs that one hook.
+    `git hook run <name>` runs that one hook. `config` is consulted for
+    `pull.rebase`; the command line wins over that key.
     """
     sub = _git_subcommand(words)
     if not sub:
         return []
     args = _git_args(words)
+    seen = config or {}
     names = list(_SOURCE_HOOKS.get(sub, ()))
     if sub == "commit" and _flag_present(args, frozenset({"--amend"})):
         names.append("post-rewrite")
     if _runs_reference_transaction(sub, args):
         names.append("reference-transaction")
-    if sub in _INDEX_HOOK_COMMANDS:
+    if _writes_index_hook(sub, args):
         names.append("post-index-change")
     if sub == "worktree" and _worktree_add_checks_out(args):
         names.append("post-checkout")
     if sub == "pull":
         names.append("post-merge")
+        if _prepares_commit_message(sub, args, seen):
+            names.append("prepare-commit-msg")
+        if _pull_rebases(args, seen) and not _flag_present(args, frozenset({"--dry-run"})):
+            # A rebase pull replays commits and runs `post-commit`. A
+            # fast-forward pull does not. `--dry-run` does not replay.
+            names.append("post-commit")
+        if _pull_merges(args, seen):
+            names.extend(["pre-merge-commit", "commit-msg"])
     if sub == "bisect" and _bisect_checks_out(args):
         names.append("post-checkout")
     if sub == "hook":
@@ -1759,13 +1784,172 @@ def source_hook_names(words: Sequence[str]) -> List[str]:
     suppressed = _commit_is_suppressed(args) or _flag_present(args, frozenset({"--abort", "--quit"}))
     if sub == "cherry-pick" and not suppressed:
         names.append("post-commit")
+    if sub == "cherry-pick" and _prepares_commit_message(sub, args, seen):
+        names.append("prepare-commit-msg")
     if sub == "revert" and not suppressed:
+        names.extend(["prepare-commit-msg", "post-commit"])
+    if sub == "merge" and _prepares_commit_message(sub, args, seen):
+        names.append("prepare-commit-msg")
+    if sub == "rebase" and _rebase_replays(args):
         names.extend(["prepare-commit-msg", "post-commit"])
     found: List[str] = []
     for name in names:
         if name not in found:
             found.append(name)
     return found
+
+
+def _stopped(args: Sequence[str]) -> bool:
+    return _flag_present(args, frozenset({"--abort", "--quit"}))
+
+
+def _rebase_replays(args: Sequence[str]) -> bool:
+    """A rebase that replays commits. `--abort`, `--quit`, and `--edit-todo` do not."""
+    return not _stopped(args) and not _flag_present(args, frozenset({"--edit-todo"}))
+
+
+def _pull_rebases(args: Sequence[str], config: Dict[str, str]) -> bool:
+    """True when this pull rebases. `--rebase` / `--no-rebase` beat `pull.rebase`."""
+    choice: Optional[bool] = None
+    for word in args:
+        if word == "--":
+            break
+        name = word.split("=", 1)[0]
+        if name == "--rebase":
+            choice = True
+        elif name == "--no-rebase":
+            choice = False
+    if choice is not None:
+        return choice
+    raw = config.get("pull.rebase", "").strip().lower()
+    return raw in {"merges", "interactive", "true", "yes", "on", "1"}
+
+
+def _pull_merges(args: Sequence[str], config: Dict[str, str]) -> bool:
+    """A pull that can create a merge commit, not a fast-forward, rebase, or dry run."""
+    if _flag_present(args, frozenset({"--dry-run", "--ff-only"})):
+        return False
+    return not _pull_rebases(args, config)
+
+
+def _prepares_commit_message(sub: str, args: Sequence[str], config: Dict[str, str]) -> bool:
+    """True when this command opens `prepare-commit-msg`.
+
+    A fast-forward and `--no-commit` do not. `cherry-pick -n` does not.
+    `pull --rebase` does, and so does a merge pull. `--ff-only` and
+    `--dry-run` do not.
+    """
+    if _stopped(args) or _flag_present(args, frozenset({"--edit-todo"})):
+        return False
+    if sub == "merge":
+        return not _flag_present(args, frozenset({"--ff-only", "--no-commit"}))
+    if sub == "cherry-pick":
+        return not _commit_is_suppressed(args)
+    if sub == "rebase":
+        return True
+    if sub == "pull":
+        if _flag_present(args, frozenset({"--dry-run", "--ff-only"})):
+            return False
+        return True
+    return False
+
+
+def _writes_index_hook(sub: str, args: Sequence[str]) -> bool:
+    """True when this command was proved to run `post-index-change`.
+
+    `apply` does so only with `--index` or `--cached`. `stash list` does not.
+    `pull` does, including `--dry-run`: a dry run still refreshed the index.
+    `--abort` and `--quit` do not.
+    """
+    if sub in _INDEX_HOOK_COMMANDS:
+        return True
+    if sub == "merge":
+        return not _stopped(args)
+    if sub in {"cherry-pick", "revert", "am"}:
+        return not _stopped(args)
+    if sub == "rebase":
+        return _rebase_replays(args)
+    if sub == "stash":
+        return _stash_verb(args) in {"push", "pop", "apply"}
+    if sub == "apply":
+        return _flag_present(args, frozenset({"--index", "--cached"}))
+    if sub == "pull":
+        return True
+    return False
+
+
+def _replace_updates(args: Sequence[str]) -> bool:
+    """True when `git replace` writes a ref. A bare list does not."""
+    if _flag_present(args, frozenset({"-d", "--delete"})):
+        return True
+    if _flag_present(args, frozenset({"-l", "--list"})):
+        return False
+    # `-f` is `--force` and does not take a value. `--format` is the list format.
+    positionals = _git_positionals(args, frozenset({"--format"}))
+    return len(positionals) >= 1
+
+
+def _runs_fsmonitor(words: Sequence[str]) -> bool:
+    """True when this command was proved to run `core.fsmonitor`.
+
+    `switch -c` at the current commit does not. A start-point does, and so
+    does switching to an existing branch. `pull --dry-run` does not.
+    `apply` does only with `--index` or `--cached`. `sparse-checkout init`
+    and `set` do. `list` does not. `switch --detach` does not. `log` and
+    `show` do not.
+    """
+    sub = _git_subcommand(words)
+    if sub in _GIT_FS_COMMANDS:
+        return True
+    args = _git_args(words)
+    if sub == "switch":
+        return _switch_runs_fsmonitor(args)
+    if sub in {"cherry-pick", "revert", "am", "diff-tree"}:
+        return True
+    if sub == "pull":
+        return not _flag_present(args, frozenset({"--dry-run"}))
+    if sub == "apply":
+        return _flag_present(args, frozenset({"--index", "--cached"}))
+    if sub == "sparse-checkout":
+        found = _git_positionals(args, frozenset({"--cone", "--no-cone", "--sparse-index"}))
+        return bool(found) and found[0] in {"init", "set"}
+    return False
+
+
+_SWITCH_CREATE = frozenset({"-c", "--create", "-C", "--force-create"})
+
+
+def _switch_runs_fsmonitor(args: Sequence[str]) -> bool:
+    """`switch -c name` stays put and does not refresh. A start-point does.
+
+    `switch --detach` updated HEAD and did not run fsmonitor.
+    """
+    if _flag_present(args, frozenset({"--detach", "-d"})):
+        return False
+    creating = False
+    extras = 0
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            extras += len(args) - index - 1
+            break
+        name, eq, _value = word.partition("=")
+        if name in _SWITCH_CREATE:
+            creating = True
+            if eq or (word.startswith("-c") and word not in {"-c", "-C"} and not word.startswith("--")):
+                index += 1
+                continue
+            index += 2
+            continue
+        if word.startswith("-") and word != "-":
+            index += 1
+            continue
+        extras += 1
+        index += 1
+    if not creating:
+        return True
+    return extras >= 1
 
 
 def _gpg_sign_requested(args: Sequence[str]) -> Optional[bool]:
@@ -1964,6 +2148,90 @@ def _resolved_ssh_command(
     if program is not None:
         return program.strip()
     return ""
+
+
+def _remote_uses_ssh(words: Sequence[str], config: Dict[str, str]) -> bool:
+    """True when `git remote update` / `show` / `prune` will exec ssh.
+
+    A path or `file://` remote does not. `show -n` does not query. `prune -n`
+    still contacts the remote. A bare `git remote` and `git remote show`
+    with no name do not.
+    """
+    if _git_subcommand(words) != "remote":
+        return False
+    args = _git_args(words)
+    action = ""
+    names: List[str] = []
+    seen = False
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            rest = list(args[index + 1 :])
+            if not seen and rest:
+                action = rest[0]
+                names.extend(rest[1:])
+            else:
+                names.extend(rest)
+            break
+        if word.startswith("-") and word != "-":
+            index += 1
+            continue
+        if not seen:
+            action = _plain(word)
+            seen = True
+        else:
+            names.append(_plain(word))
+        index += 1
+    if action == "show" and _flag_present(args, frozenset({"-n"})):
+        return False
+    if action == "update":
+        chosen = names or [
+            key.split(".")[1]
+            for key, value in config.items()
+            if key.startswith("remote.") and key.endswith(".url") and value.strip()
+        ]
+    elif action in {"show", "prune"} and names:
+        chosen = names
+    else:
+        return False
+    for name in chosen:
+        url = config.get(f"remote.{name.lower()}.url", "").strip()
+        if url and _ssh_transport(url):
+            return True
+    return False
+
+
+def _maintenance_prefetches(words: Sequence[str], config: Dict[str, str]) -> bool:
+    """`git maintenance run --task=prefetch` fetches an ssh remote.
+
+    A bare `git maintenance run` does not prefetch unless that task is named.
+    A path or `file://` remote does not exec ssh.
+    """
+    if _git_subcommand(words) != "maintenance":
+        return False
+    args = _git_args(words)
+    if not args or args[0] != "run":
+        return False
+    prefetch = False
+    index = 1
+    while index < len(args):
+        word = args[index]
+        name, eq, value = word.partition("=")
+        if name == "--task":
+            task = value if eq else (args[index + 1] if index + 1 < len(args) else "")
+            if not eq:
+                index += 1
+            if task == "prefetch":
+                prefetch = True
+        index += 1
+    if not prefetch:
+        return False
+    return any(
+        _ssh_transport(value)
+        for key, value in config.items()
+        if key.startswith("remote.") and key.endswith(".url") and value.strip()
+    )
 
 
 def _archive_uses_ssh(words: Sequence[str]) -> bool:
@@ -2420,10 +2688,15 @@ def _triggered_git_commands(
         return []
     found: List[str] = []
     monitor = config.get("core.fsmonitor", "")
-    if monitor and sub in _GIT_FS_COMMANDS:
+    if monitor and _runs_fsmonitor(words):
         found.append(monitor)
     ssh = _resolved_ssh_command(config, assignments, parent_env)
-    if ssh and (sub in _GIT_SSH_COMMANDS or _archive_uses_ssh(words)):
+    if ssh and (
+        sub in _GIT_SSH_COMMANDS
+        or _archive_uses_ssh(words)
+        or _remote_uses_ssh(words, config)
+        or _maintenance_prefetches(words, config)
+    ):
         found.append(ssh)
     proxy = _git_proxy_program(words, config, assignments, parent_env, default_remote)
     if proxy:
@@ -2874,14 +3147,24 @@ def _ssh_proxy_commands(command: Sequence[str]) -> List[str]:
     return [found]
 
 
-def _tar_commands(command: Sequence[str]) -> List[str]:
+def _tar_commands(
+    command: Sequence[str], assignments: Sequence[str] = ()
+) -> List[str]:
     """Programs GNU tar runs for `--to-command`, the compress program, and rsh.
 
     `-z` selects gzip by itself and is not a shell string. `-I cmd` and
     `--use-compress-program` are. Both forms run, so each one is returned.
     `--rsh-command` execs only for a remote archive (`host:file`) and not
     when `--force-local` is set. A local archive leaves the program unused.
+    `TAR_OPTIONS` is prepended. Tar splits that string on whitespace, and a
+    value with no extra word (`--to-command=sudo`) is what actually runs.
     """
+    prefix = ""
+    for name, value in _assignment_pairs(assignments):
+        if name == "TAR_OPTIONS":
+            prefix = value
+    if prefix.strip():
+        command = [command[0], *prefix.split(), *list(command[1:])]
     found: List[str] = []
     rsh = ""
     force_local = False
