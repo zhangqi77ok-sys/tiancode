@@ -219,7 +219,8 @@ def _git_attribute_reason(
     run `smudge`. `stash pop`, `stash apply`, and `stash branch` do too.
     `worktree add` checks out unless `--no-checkout` is set. `checkout-index`
     does when it is given a path, `-a`, or `--stdin`.     `diff`, `show`, and
-    `log -p` run `textconv`. `whatchanged -p` does too. `whatchanged` without
+    `log -p` run `textconv`. `whatchanged -p` does too, including when a newer
+    git only accepts it with `--i-still-use-this`. `whatchanged` without
     a patch and `format-patch` do not. `diff-index`, `diff-tree`, and
     `diff-files` run it only with both `-p` and `--textconv`. `blame` and
     `annotate` run it unless `--no-textconv`. `grep --textconv` runs it;

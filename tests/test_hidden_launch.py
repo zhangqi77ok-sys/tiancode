@@ -541,6 +541,18 @@ def _git(repo: Path, args: list[str], **extra: str) -> subprocess.CompletedProce
     return _run(["git", *args], repo, env)
 
 
+def _whatchanged(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run `git whatchanged`. A newer git refuses unless `--i-still-use-this` is set.
+
+    The flag only lifts that refusal. With `-p` the command still runs textconv,
+    so the guard does not special-case a git version.
+    """
+    proved = _git(repo, ["whatchanged", *args])
+    if "i-still-use-this" in proved.stderr:
+        return _git(repo, ["whatchanged", "--i-still-use-this", *args])
+    return proved
+
+
 def test_pic_sh_and_groff_preprocessor(tmp_path: Path) -> None:
     import shutil
 
@@ -2507,10 +2519,10 @@ def test_proxy_pager_helpers_and_more_filters(tmp_path: Path) -> None:
     (filtered / "file.txt").write_text("hello\nnext\n", encoding="utf-8")
     assert _git(filtered, ["commit", "-am", "next"]).returncode == 0
     marker.unlink(missing_ok=True)
-    proved = _git(filtered, ["whatchanged", "-p", "-1"])
+    proved = _whatchanged(filtered, ["-p", "-1"])
     assert marker.exists(), proved.stderr
     marker.unlink()
-    missed = _git(filtered, ["whatchanged", "-1"])
+    missed = _whatchanged(filtered, ["-1"])
     assert not marker.exists(), missed.stderr
     missed = _git(filtered, ["format-patch", "-1", "--stdout"])
     assert not marker.exists(), missed.stderr
@@ -2539,7 +2551,9 @@ def test_proxy_pager_helpers_and_more_filters(tmp_path: Path) -> None:
     _git(filtered, ["config", "diff.mine.textconv", "sudo reboot"])
     assert launch_block_reason("git cat-file --textconv HEAD:file.txt", filtered) is not None
     assert launch_block_reason("git whatchanged -p -1", filtered) is not None
+    assert launch_block_reason("git whatchanged --i-still-use-this -p -1", filtered) is not None
     assert launch_block_reason("git whatchanged -1", filtered) is None
+    assert launch_block_reason("git whatchanged --i-still-use-this -1", filtered) is None
     assert launch_block_reason("git format-patch -1 --stdout", filtered) is None
     assert launch_block_reason("git diff-index -p --textconv HEAD", filtered) is not None
     assert launch_block_reason("git diff-index -p HEAD", filtered) is None
