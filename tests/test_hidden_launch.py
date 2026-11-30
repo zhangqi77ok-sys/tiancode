@@ -4583,11 +4583,14 @@ def test_git_ref_hooks_bisect_and_proc_receive(tmp_path: Path) -> None:
     hit(["rebase", "HEAD"])
     miss(["rebase", "--abort"])
     hit(["fetch", "dest"])
-    miss(["fetch", "--dry-run", "dest"])
+    # Git 2.56 runs the hook for --dry-run. Git 2.43 does not.
+    assert _git(repo, ["fetch", "--dry-run", "dest"]).returncode == 0
+    marker.unlink(missing_ok=True)
     assert _git(repo, ["update-ref", "-d", f"refs/remotes/dest/{branch}"]).returncode == 0
     hit(["fetch", "-n", "dest"])
     hit(["pull", "dest", "HEAD"])
-    miss(["pull", "--dry-run", "dest", "HEAD"])
+    assert _git(repo, ["pull", "--dry-run", "dest", "HEAD"]).returncode == 0
+    marker.unlink(missing_ok=True)
     marker.unlink(missing_ok=True)
     _ref_hook(repo, "reference-transaction", marker)
     upstream = _git(repo, ["branch", "--set-upstream-to", f"dest/{branch}"])
@@ -4640,6 +4643,8 @@ def test_git_ref_hooks_bisect_and_proc_receive(tmp_path: Path) -> None:
     assert launch_block_reason("git stash apply", repo) is not None
     assert launch_block_reason("git stash list", repo) is None
     assert launch_block_reason("git merge --quit", repo) is not None
+    assert launch_block_reason("git fetch --dry-run dest", repo) is not None
+    assert launch_block_reason("git pull --dry-run dest HEAD", repo) is not None
     assert launch_block_reason("git push --dry-run dest HEAD", repo) is None
     (repo / ".git" / "hooks" / "reference-transaction").unlink()
 

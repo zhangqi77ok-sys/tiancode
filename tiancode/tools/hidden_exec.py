@@ -1678,7 +1678,10 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
     """True when this command was proved to run `reference-transaction`.
 
     `commit` does, including `--dry-run` on gits that skip the hook: the
-    rule stays. `fetch -n` is `--no-tags`, not a dry run. `checkout` and
+    rule stays. `fetch -n` is `--no-tags`, not a dry run. `fetch` and
+    `pull` commit a ref transaction even with `--dry-run` on Git 2.56, so
+    the hook is checked; Git 2.43 skipped it. `push --dry-run` still does
+    not. `checkout` and
     `switch` update HEAD. Git 2.43 skipped the hook for an existing
     branch; a newer git runs it, so both commands are checked.
     `stash apply` and `merge --quit` write or delete `AUTO_MERGE` on
@@ -1695,7 +1698,9 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
     if sub == "push":
         return not _flag_present(args, frozenset({"-n", "--dry-run"}))
     if sub in {"fetch", "pull"}:
-        return not _flag_present(args, frozenset({"--dry-run"}))
+        # Git 2.56 commits a ref transaction even when --dry-run writes
+        # nothing, and the hook runs. Git 2.43 did not.
+        return True
     if sub == "merge":
         # `--quit` deletes AUTO_MERGE. Git 2.56 does that through a ref
         # transaction even when the ref is absent; Git 2.43 only unlinked a
