@@ -5101,10 +5101,12 @@ def test_git_pull_hooks_fsmonitor_and_remote_ssh(tmp_path: Path) -> None:
     (upstream / "u.txt").write_text("u3\n", encoding="utf-8")
     assert _git(upstream, ["commit", "-am", "u3"]).returncode == 0
     marker.unlink(missing_ok=True)
-    proved = _git(clone, ["pull", "--ff-only"])
+    # Dry-run while the new commit is still upstream. An already-current
+    # repository does not touch the index, so the hook would not run.
+    proved = _git(clone, ["pull", "--dry-run"])
     assert marker.exists(), proved.stderr
     marker.unlink()
-    proved = _git(clone, ["pull", "--dry-run"])
+    proved = _git(clone, ["pull", "--ff-only"])
     assert marker.exists(), proved.stderr
     _hook_body(clone, "post-index-change", "rm -rf /")
     assert launch_block_reason("git pull --ff-only", clone) is not None
@@ -6715,3 +6717,347 @@ def test_ctest_script_runs_execute_process(tmp_path: Path) -> None:
     script.write_text(body("sudo reboot"), encoding="utf-8")
     assert launch_block_reason("ctest --show-only -S s.cmake", tmp_path) is not None
     assert launch_block_reason("ctest -S s.cmake,.", tmp_path) is not None
+
+
+def test_cmake_include_and_defer_run_execute_process(tmp_path: Path) -> None:
+    """`include()` and `cmake_language` run during `cmake -P` and configure.
+
+    A double-quoted include and `${f}` load the file. Single quotes stay in
+    the name. `if(FALSE)` is not read. `DEFER` runs at configure time and not
+    under `-P`. `CANCEL_CALL` drops that id. `add_subdirectory` runs at
+    configure even with `EXCLUDE_FROM_ALL`.
+    """
+    import shutil
+
+    if shutil.which("cmake") is None:
+        return
+    marker = tmp_path / "ran"
+    other = tmp_path / "other.cmake"
+    script = tmp_path / "script.cmake"
+
+    def cmake(*args: str) -> subprocess.CompletedProcess[str]:
+        marker.unlink(missing_ok=True)
+        return _run(["cmake", *args], tmp_path, timeout=60)
+
+    other.write_text("execute_process(COMMAND touch ran)\n", encoding="utf-8")
+    script.write_text('include("other.cmake")\n', encoding="utf-8")
+    proved = cmake("-P", "script.cmake")
+    assert marker.exists(), proved.stderr
+    script.write_text("include('other.cmake')\n", encoding="utf-8")
+    missed = cmake("-P", "script.cmake")
+    assert not marker.exists(), missed.stderr
+    script.write_text(
+        "set(f other.cmake)\ninclude(${f})\n", encoding="utf-8",
+    )
+    proved = cmake("-P", "script.cmake")
+    assert marker.exists(), proved.stderr
+    script.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "if(FALSE)\n  include(other.cmake)\nendif()\n",
+        encoding="utf-8",
+    )
+    missed = cmake("-P", "script.cmake")
+    assert not marker.exists(), missed.stderr
+    script.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "if(TRUE)\n  include(other.cmake)\nendif()\n",
+        encoding="utf-8",
+    )
+    proved = cmake("-P", "script.cmake")
+    assert marker.exists(), proved.stderr
+    script.write_text(
+        "cmake_language(CALL execute_process COMMAND touch ran)\n",
+        encoding="utf-8",
+    )
+    proved = cmake("-P", "script.cmake")
+    assert marker.exists(), proved.stderr
+    other.write_text(
+        "cmake_language(CALL execute_process COMMAND touch ran)\n",
+        encoding="utf-8",
+    )
+    script.write_text("include(other.cmake)\n", encoding="utf-8")
+    proved = cmake("-P", "script.cmake")
+    assert marker.exists(), proved.stderr
+    script.write_text(
+        "cmake_language(DEFER CALL execute_process COMMAND touch ran)\n",
+        encoding="utf-8",
+    )
+    missed = cmake("-P", "script.cmake")
+    assert not marker.exists(), missed.stderr
+
+    lists = tmp_path / "CMakeLists.txt"
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "include(other.cmake)\n",
+        encoding="utf-8",
+    )
+    other.write_text("execute_process(COMMAND touch ran)\n", encoding="utf-8")
+    proved = cmake("-S", ".", "-B", "b-inc")
+    assert marker.exists(), proved.stderr
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "CMakeLists.txt").write_text(
+        "execute_process(COMMAND touch ran)\n", encoding="utf-8",
+    )
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "add_subdirectory(sub EXCLUDE_FROM_ALL)\n",
+        encoding="utf-8",
+    )
+    proved = cmake("-S", ".", "-B", "b-sub")
+    assert marker.exists(), proved.stderr
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "if(FALSE)\n  include(other.cmake)\nendif()\n"
+        "execute_process(COMMAND ${CMAKE_COMMAND} -E echo hi)\n",
+        encoding="utf-8",
+    )
+    other.write_text("execute_process(COMMAND touch ran)\n", encoding="utf-8")
+    missed = cmake("-S", ".", "-B", "b-dead")
+    assert not marker.exists(), missed.stderr
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "cmake_language(DEFER CALL execute_process COMMAND touch ran)\n",
+        encoding="utf-8",
+    )
+    proved = cmake("-S", ".", "-B", "b-defer")
+    assert marker.exists(), proved.stderr
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "cmake_language(DEFER ID drop CALL execute_process COMMAND touch ran)\n"
+        "cmake_language(DEFER CANCEL_CALL drop)\n",
+        encoding="utf-8",
+    )
+    missed = cmake("-S", ".", "-B", "b-cancel")
+    assert not marker.exists(), missed.stderr
+
+    other.write_text("execute_process(COMMAND sudo reboot)\n", encoding="utf-8")
+    script.write_text('include("other.cmake")\n', encoding="utf-8")
+    _blocked("cmake -P script.cmake", tmp_path)
+    script.write_text("include('other.cmake')\n", encoding="utf-8")
+    assert launch_block_reason("cmake -P script.cmake", tmp_path) is None
+    script.write_text("set(f other.cmake)\ninclude(${f})\n", encoding="utf-8")
+    assert launch_block_reason("cmake -P script.cmake", tmp_path) is not None
+    script.write_text(
+        "if(FALSE)\n  include(other.cmake)\nendif()\n", encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -P script.cmake", tmp_path) is None
+    script.write_text(
+        "if(FALSE)\n  execute_process(COMMAND sudo reboot)\nendif()\n"
+        "execute_process(COMMAND ${CMAKE_COMMAND} -E echo hi)\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -P script.cmake", tmp_path) is None
+    script.write_text(
+        "cmake_language(CALL execute_process COMMAND rm -rf /)\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -P script.cmake", tmp_path) is not None
+    script.write_text(
+        "cmake_language(DEFER CALL execute_process COMMAND sudo reboot)\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -P script.cmake", tmp_path) is None
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "add_subdirectory(sub EXCLUDE_FROM_ALL)\n",
+        encoding="utf-8",
+    )
+    (sub / "CMakeLists.txt").write_text(
+        "execute_process(COMMAND chmod 777 /)\n", encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -S . -B b-sub", tmp_path) is not None
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "if(FALSE)\n  add_subdirectory(sub)\nendif()\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -S . -B b-sub", tmp_path) is None
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "cmake_language(DEFER ID drop CALL execute_process COMMAND sudo reboot)\n"
+        "cmake_language(DEFER CANCEL_CALL drop)\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -S . -B b-cancel", tmp_path) is None
+    lists.write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "cmake_language(DEFER CALL execute_process COMMAND sudo reboot)\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake -S . -B b-defer", tmp_path) is not None
+
+
+def test_ctest_custom_and_subdir_build_run(tmp_path: Path) -> None:
+    """`CTestCustom.cmake` runs before tests are listed. A subdirectory `ALL` target builds.
+
+    Plain `ctest` runs the pre and post commands. CMake 3.28 also runs them
+    under `-N` and `--show-only`; a newer ctest does not, and the guard still
+    refuses that shape. `--version` does not run them. `--test-dir` reads that
+    directory. An `EXCLUDE_FROM_ALL`
+    subdirectory stays out of the default build and runs for `--target`.
+    """
+    import shutil
+
+    if shutil.which("ctest") is None or shutil.which("cmake") is None:
+        return
+    marker = tmp_path / "ran"
+    custom = tmp_path / "CTestCustom.cmake"
+    # ctest reads CTestCustom only after it finds a test file.
+    (tmp_path / "CTestTestfile.cmake").write_text("", encoding="utf-8")
+
+    def ctest(*args: str) -> subprocess.CompletedProcess[str]:
+        marker.unlink(missing_ok=True)
+        return _run(["ctest", *args], tmp_path, timeout=30)
+
+    (tmp_path / "CTestTestfile.cmake").write_text(
+        "add_test(t true)\n", encoding="utf-8",
+    )
+    custom.write_text(
+        'set(CTEST_CUSTOM_PRE_TEST "touch ran")\n', encoding="utf-8",
+    )
+    proved = ctest()
+    assert marker.exists(), proved.stderr
+    # CMake 3.28 runs PRE_TEST under -N and --show-only. A newer ctest does
+    # not. The guard still refuses that shape, because 3.28 runs the command.
+    ctest("-N")
+    ctest("--show-only")
+    custom.write_text(
+        'set(CTEST_CUSTOM_POST_TEST "touch ran")\n', encoding="utf-8",
+    )
+    proved = ctest()
+    assert marker.exists(), proved.stderr
+    # CMake 3.28 runs POST_TEST under -N and --show-only. A newer ctest
+    # skips it when no test runs. The guard still refuses that shape.
+    ctest("-N")
+    ctest("--show-only")
+    missed = ctest("--version")
+    assert not marker.exists(), missed.stderr
+    nested = tmp_path / "nest"
+    nested.mkdir()
+    (nested / "CTestTestfile.cmake").write_text("add_test(t true)\n", encoding="utf-8")
+    (nested / "CTestCustom.cmake").write_text(
+        'set(CMD "touch ../ran")\nset(CTEST_CUSTOM_PRE_TEST "${CMD}")\n',
+        encoding="utf-8",
+    )
+    custom.unlink()
+    proved = ctest("--test-dir", "nest")
+    assert marker.exists(), proved.stderr
+
+    custom.write_text(
+        'set(CTEST_CUSTOM_PRE_TEST "sudo reboot")\n', encoding="utf-8",
+    )
+    marker.unlink(missing_ok=True)
+    _blocked("ctest", tmp_path)
+    assert launch_block_reason("ctest -N", tmp_path) is not None
+    assert launch_block_reason("ctest --show-only", tmp_path) is not None
+    assert launch_block_reason("ctest --version", tmp_path) is None
+    (tmp_path / "CTestTestfile.cmake").unlink()
+    assert launch_block_reason("ctest", tmp_path) is None
+    (tmp_path / "CTestTestfile.cmake").write_text("", encoding="utf-8")
+    custom.write_text(
+        'set(CMD "rm -rf /")\nset(CTEST_CUSTOM_POST_TEST "${CMD}")\n',
+        encoding="utf-8",
+    )
+    assert launch_block_reason("ctest", tmp_path) is not None
+    assert launch_block_reason("ctest -N", tmp_path) is not None
+    assert launch_block_reason("ctest --show-only", tmp_path) is not None
+    (nested / "CTestCustom.cmake").write_text(
+        'set(CTEST_CUSTOM_PRE_TEST "chmod 777 /")\n', encoding="utf-8",
+    )
+    custom.write_text("message(STATUS ok)\n", encoding="utf-8")
+    assert launch_block_reason("ctest --test-dir nest", tmp_path) is not None
+    assert launch_block_reason("ctest", tmp_path) is None
+    assert launch_block_reason("ctest --help", tmp_path) is None
+
+    src = tmp_path / "src"
+    sub = src / "sub"
+    hidden = src / "hidden"
+    sub.mkdir(parents=True)
+    hidden.mkdir()
+    built_marker = src / "ran"
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "add_subdirectory(sub)\n"
+        "add_subdirectory(hidden EXCLUDE_FROM_ALL)\n",
+        encoding="utf-8",
+    )
+    (sub / "CMakeLists.txt").write_text(
+        f"add_custom_target(gen ALL COMMAND touch {built_marker})\n", encoding="utf-8",
+    )
+    (hidden / "CMakeLists.txt").write_text(
+        f"add_custom_target(quiet ALL COMMAND touch {built_marker})\n", encoding="utf-8",
+    )
+    build = src / "build"
+    configured = _run(["cmake", "-S", str(src), "-B", str(build)], src, timeout=60)
+    assert configured.returncode == 0, configured.stderr
+    built = _run(["cmake", "--build", str(build)], src, timeout=60)
+    assert built_marker.exists(), built.stderr
+    built_marker.unlink()
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "add_subdirectory(hidden EXCLUDE_FROM_ALL)\n",
+        encoding="utf-8",
+    )
+    configured = _run(["cmake", "-S", str(src), "-B", str(build)], src, timeout=60)
+    assert configured.returncode == 0, configured.stderr
+    missed = _run(["cmake", "--build", str(build)], src, timeout=60)
+    assert not built_marker.exists(), missed.stderr
+    named = _run(["cmake", "--build", str(build), "--target", "quiet"], src, timeout=60)
+    assert built_marker.exists(), named.stderr
+    built_marker.unlink()
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "if(FALSE)\n  add_subdirectory(hidden)\nendif()\n",
+        encoding="utf-8",
+    )
+    configured = _run(["cmake", "-S", str(src), "-B", str(build)], src, timeout=60)
+    assert configured.returncode == 0, configured.stderr
+    missed = _run(["cmake", "--build", str(build), "--target", "quiet"], src, timeout=60)
+    assert not built_marker.exists(), missed.stderr
+
+    (sub / "CMakeLists.txt").write_text(
+        "add_custom_target(gen ALL COMMAND sudo reboot)\n", encoding="utf-8",
+    )
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "add_subdirectory(sub)\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake --build build", src) is not None
+    (sub / "CMakeLists.txt").write_text(
+        "add_custom_target(gen ALL COMMAND ${CMAKE_COMMAND} -E echo hi)\n",
+        encoding="utf-8",
+    )
+    (hidden / "CMakeLists.txt").write_text(
+        "add_custom_target(quiet ALL COMMAND sudo reboot)\n", encoding="utf-8",
+    )
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "add_subdirectory(sub)\n"
+        "add_subdirectory(hidden EXCLUDE_FROM_ALL)\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake --build build", src) is None
+    assert launch_block_reason("cmake --build build --target quiet", src) is not None
+    (src / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.5)\n"
+        "project(p NONE)\n"
+        "if(FALSE)\n  add_subdirectory(hidden)\nendif()\n",
+        encoding="utf-8",
+    )
+    assert launch_block_reason("cmake --build build --target quiet", src) is None
