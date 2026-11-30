@@ -1680,8 +1680,11 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
     `commit` does, including `--dry-run` on gits that skip the hook: the
     rule stays. `fetch -n` is `--no-tags`, not a dry run. `checkout` and
     `switch` update HEAD. Git 2.43 skipped the hook for an existing
-    branch; a newer git runs it, so both commands are checked. `gc --auto`
-    does not.
+    branch; a newer git runs it, so both commands are checked.
+    `stash apply` and `merge --quit` write or delete `AUTO_MERGE` on
+    Git 2.56 and therefore run the hook; Git 2.43 did not. The hook is
+    checked either way. `gc --auto` does not. `merge --abort` with no
+    merge in progress exits before any ref update.
     """
     if sub in {"commit", "update-ref", "reset"}:
         return True
@@ -1694,7 +1697,10 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
     if sub in {"fetch", "pull"}:
         return not _flag_present(args, frozenset({"--dry-run"}))
     if sub == "merge":
-        return not _flag_present(args, frozenset({"--abort", "--quit"}))
+        # `--quit` deletes AUTO_MERGE. Git 2.56 does that through a ref
+        # transaction even when the ref is absent; Git 2.43 only unlinked a
+        # file. `--abort` with no merge dies before any update.
+        return not _flag_present(args, frozenset({"--abort"}))
     if sub == "rebase":
         return not _flag_present(args, frozenset({"--abort", "--quit", "--edit-todo"}))
     if sub == "branch":
@@ -1709,7 +1715,7 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
     if sub == "notes":
         return _notes_verb(args) in {"add", "append"}
     if sub == "stash":
-        return _stash_verb(args) in {"push", "pop", "drop"}
+        return _stash_verb(args) in {"push", "pop", "drop", "apply"}
     return False
 
 

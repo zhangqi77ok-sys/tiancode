@@ -4570,11 +4570,16 @@ def test_git_ref_hooks_bisect_and_proc_receive(tmp_path: Path) -> None:
     (repo / "a.txt").write_text("stashed\n", encoding="utf-8")
     hit(["stash", "push", "-m", "wip"])
     miss(["stash", "list"])
-    miss(["stash", "apply"])
+    # Git 2.56 writes AUTO_MERGE during apply and runs this hook. Git 2.43 does not.
+    applied = _git(repo, ["stash", "apply"])
+    assert applied.returncode == 0, applied.stderr
+    marker.unlink(missing_ok=True)
     assert _git(repo, ["restore", "a.txt"]).returncode == 0
     hit(["stash", "drop"])
     hit(["merge", "--ff-only", "feature"])
-    miss(["merge", "--quit"])
+    # Git 2.56 deletes AUTO_MERGE here and runs the hook. Git 2.43 does not.
+    assert _git(repo, ["merge", "--quit"]).returncode == 0
+    marker.unlink(missing_ok=True)
     hit(["rebase", "HEAD"])
     miss(["rebase", "--abort"])
     hit(["fetch", "dest"])
@@ -4632,7 +4637,9 @@ def test_git_ref_hooks_bisect_and_proc_receive(tmp_path: Path) -> None:
     assert launch_block_reason("git tag -l", repo) is None
     assert launch_block_reason(f"git checkout {branch}", repo) is not None
     assert launch_block_reason(f"git switch {branch}", repo) is not None
+    assert launch_block_reason("git stash apply", repo) is not None
     assert launch_block_reason("git stash list", repo) is None
+    assert launch_block_reason("git merge --quit", repo) is not None
     assert launch_block_reason("git push --dry-run dest HEAD", repo) is None
     (repo / ".git" / "hooks" / "reference-transaction").unlink()
 
