@@ -1679,7 +1679,8 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
 
     `commit` does, including `--dry-run` on gits that skip the hook: the
     rule stays. `fetch -n` is `--no-tags`, not a dry run. `checkout` and
-    `switch` do it only when they create or reset a branch. `gc --auto`
+    `switch` update HEAD. Git 2.43 skipped the hook for an existing
+    branch; a newer git runs it, so both commands are checked. `gc --auto`
     does not.
     """
     if sub in {"commit", "update-ref", "reset"}:
@@ -1700,10 +1701,11 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
         return _branch_updates_ref(args)
     if sub == "tag":
         return _tag_updates_ref(args)
-    if sub == "checkout":
-        return _flag_present(args, frozenset({"-b", "-B"}))
-    if sub == "switch":
-        return _flag_present(args, frozenset({"-c", "-C", "--create", "--force-create"}))
+    if sub in {"checkout", "switch"}:
+        # Switching HEAD is a reference update. Git 2.43 did not run this
+        # hook for an existing branch; a newer git does. The hook is checked
+        # either way.
+        return True
     if sub == "notes":
         return _notes_verb(args) in {"add", "append"}
     if sub == "stash":

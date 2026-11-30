@@ -4286,6 +4286,10 @@ def _git_env(home: Path, **extra: str) -> dict[str, str]:
         "GIT_COMMITTER_EMAIL": "t@example.com",
     })
     env.update(extra)
+    # A runner may set XDG_CONFIG_HOME to its own home. Git then ignores
+    # $HOME/.config/git/config. Point it at the home this test created.
+    home_now = env.get("HOME", "")
+    env["XDG_CONFIG_HOME"] = str(Path(home_now) / ".config") if home_now else "/tmp/tiancode-no-xdg"
     return env
 
 
@@ -4333,7 +4337,10 @@ def test_git_global_config_alias_include_and_directory(tmp_path: Path) -> None:
     xdg = home / ".config" / "git"
     xdg.mkdir(parents=True)
     (xdg / "config").write_text(f"[core]\n\tfsmonitor = {script}\n", encoding="utf-8")
-    (home / ".gitconfig").write_text("[user]\n\tname = t\n", encoding="utf-8")
+    # Prove the XDG file by itself. A ~/.gitconfig that merely omits the key
+    # still loads XDG on Git 2.43 and does not on a newer git, so that mix is
+    # not the assertion.
+    (home / ".gitconfig").unlink()
     proved = _run(["git", "status"], repo, env)
     assert marker.exists(), proved.stderr
     marker.unlink()
@@ -4550,9 +4557,13 @@ def test_git_ref_hooks_bisect_and_proc_receive(tmp_path: Path) -> None:
     (repo / "feature.txt").write_text("f\n", encoding="utf-8")
     assert _git(repo, ["add", "feature.txt"]).returncode == 0
     assert _git(repo, ["commit", "-m", "feature"]).returncode == 0
-    miss(["checkout", branch])
+    # An existing branch may or may not run reference-transaction, depending
+    # on the git version. The guard checks the hook either way.
+    assert _git(repo, ["checkout", branch]).returncode == 0
+    marker.unlink(missing_ok=True)
     hit(["switch", "-c", "switched"])
-    miss(["switch", branch])
+    assert _git(repo, ["switch", branch]).returncode == 0
+    marker.unlink(missing_ok=True)
     hit(["notes", "add", "-m", "hello"])
     hit(["notes", "append", "-m", "more"])
     miss(["notes", "show"])
@@ -4619,7 +4630,8 @@ def test_git_ref_hooks_bisect_and_proc_receive(tmp_path: Path) -> None:
     assert launch_block_reason("git gc --auto", repo) is None
     assert launch_block_reason("git branch", repo) is None
     assert launch_block_reason("git tag -l", repo) is None
-    assert launch_block_reason(f"git checkout {branch}", repo) is None
+    assert launch_block_reason(f"git checkout {branch}", repo) is not None
+    assert launch_block_reason(f"git switch {branch}", repo) is not None
     assert launch_block_reason("git stash list", repo) is None
     assert launch_block_reason("git push --dry-run dest HEAD", repo) is None
     (repo / ".git" / "hooks" / "reference-transaction").unlink()
