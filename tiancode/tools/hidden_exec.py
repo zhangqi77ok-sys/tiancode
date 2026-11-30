@@ -76,11 +76,12 @@ _GIT_BUILTINS = frozenset({
 })
 # Proved to invoke core.fsmonitor. A later git command is not assumed.
 # `show` and `log` were proved not to. `stash list` was not, but `stash`
-# stays because `stash push` was.
+# stays because `stash push` was. `repack` was proved, including `-n`.
 _GIT_FS_COMMANDS = frozenset({
     "status", "diff", "checkout", "ls-files", "stash", "merge", "commit",
     "add", "reset", "restore", "rebase", "update-index", "diff-files",
     "diff-index", "grep", "blame", "annotate", "checkout-index", "mv", "rm",
+    "repack",
 })
 # The value is only refused when it is itself dangerous, so a local fetch
 # that would not have called ssh is an acceptable extra block.
@@ -1636,17 +1637,17 @@ def _stash_verb(args: Sequence[str]) -> str:
 
 
 def _bisect_checks_out(args: Sequence[str]) -> bool:
-    """`bisect reset` checks out. `bisect start` does only when revisions are named.
+    """`reset` checks out. Every `start` is treated as a checkout too.
 
-    A bare `git bisect start` waits for good and bad and does not check out.
-    `log` and `visualize` do not either.
+    The first bare `git bisect start` only writes the bisect refs. Starting
+    again while a bisect is already running checks out and refreshes the
+    worktree, including `post-checkout` and `post-index-change`. The guard
+    cannot see that state. `log` does not check out.
     """
     found = _git_positionals(args, frozenset({"-b", "--bad", "--good", "--term-old", "--term-new"}))
     if not found:
         return False
-    if found[0] == "reset":
-        return True
-    return found[0] == "start" and len(found) > 1
+    return found[0] in {"reset", "start"}
 
 
 def _hook_run_name(args: Sequence[str]) -> str:
@@ -1719,10 +1720,25 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
         # either way.
         return True
     if sub == "notes":
-        # `remove` and `copy` write a notes ref. `prune` and `show` do not.
-        return _notes_verb(args) in {"add", "append", "remove", "copy"}
+        # `remove`, `copy`, and `merge` write a notes ref. `prune` and `show` do not.
+        return _notes_verb(args) in {"add", "append", "remove", "copy", "merge"}
     if sub == "stash":
-        return _stash_verb(args) in {"push", "pop", "drop", "apply"}
+        # `branch` checks a stash out. `store` and `clear` write the stash ref.
+        # `list` and `show` do not.
+        return _stash_verb(args) in {"push", "pop", "drop", "apply", "branch", "store", "clear"}
+    if sub == "bisect":
+        # `start` writes the bisect refs even when it does not check out.
+        # A second bare `start` also refreshes the worktree. `reset` writes
+        # the refs too. `log` does not.
+        return _bisect_verb(args) in {"start", "reset"}
+    if sub == "fast-import":
+        return True
+    if sub == "worktree":
+        # `add` updates HEAD in the new worktree even with `--no-checkout`.
+        # `list`, `move`, and `remove` were not proved to.
+        return _worktree_action(args) == "add"
+    if sub == "maintenance":
+        return _maintenance_updates_refs(args)
     if sub == "cherry-pick":
         # `-n` / `--no-commit` does not move a branch, but Git 2.56 still
         # runs this hook. Git 2.43 did not. The hook is checked either way.
@@ -1748,7 +1764,8 @@ def source_hook_names(
     `revert -n` do not create the commit those hooks follow. `commit --amend`
     also runs `post-rewrite`. `reference-transaction` runs for the ref
     updates listed in `_runs_reference_transaction`, not for a read-only
-    `status` or `log`. `bisect start` and `bisect reset` run `post-checkout`.
+    `status` or `log`. `bisect reset` runs `post-checkout`. A later bare
+    `bisect start` does too, so every `start` is checked.
     `git hook run <name>` runs that one hook. `config` is consulted for
     `pull.rebase`; the command line wins over that key.
     """
@@ -1765,6 +1782,8 @@ def source_hook_names(
     if _writes_index_hook(sub, args):
         names.append("post-index-change")
     if sub == "worktree" and _worktree_add_checks_out(args):
+        names.append("post-checkout")
+    if sub == "stash" and _stash_verb(args) == "branch":
         names.append("post-checkout")
     if sub == "pull":
         names.append("post-merge")
@@ -1871,11 +1890,21 @@ def _writes_index_hook(sub: str, args: Sequence[str]) -> bool:
     if sub == "rebase":
         return _rebase_replays(args)
     if sub == "stash":
-        return _stash_verb(args) in {"push", "pop", "apply"}
+        # `branch` rewrites the index. `store` and `clear` only move the
+        # stash ref. `list` does not write the index either.
+        return _stash_verb(args) in {"push", "pop", "apply", "branch"}
     if sub == "apply":
         return _flag_present(args, frozenset({"--index", "--cached"}))
     if sub == "pull":
         return True
+    if sub == "sparse-checkout":
+        return _sparse_checkout_verb(args) in _SPARSE_REFRESH
+    if sub == "worktree":
+        return _worktree_writes_index(args)
+    if sub == "bisect":
+        return _bisect_checks_out(args)
+    if sub == "read-tree":
+        return not _read_tree_dry_run(args)
     return False
 
 
@@ -1894,10 +1923,11 @@ def _runs_fsmonitor(words: Sequence[str]) -> bool:
     """True when this command was proved to run `core.fsmonitor`.
 
     `switch -c` at the current commit does not. A start-point does, and so
-    does switching to an existing branch. `pull --dry-run` does not.
-    `apply` does only with `--index` or `--cached`. `sparse-checkout init`
-    and `set` do. `list` does not. `switch --detach` does not. `log` and
-    `show` do not.
+    does switching to an existing branch. Bare `switch --detach` does not;
+    `switch --detach <start>` does. `pull --dry-run` does not.
+    `apply` does only with `--index` or `--cached`. `sparse-checkout init`,
+    `set`, `add`, `reapply`, and `disable` do. `list` does not. `log` and
+    `show` do not. `gc --auto` does not. `read-tree -n` does not.
     """
     sub = _git_subcommand(words)
     if sub in _GIT_FS_COMMANDS:
@@ -1912,8 +1942,17 @@ def _runs_fsmonitor(words: Sequence[str]) -> bool:
     if sub == "apply":
         return _flag_present(args, frozenset({"--index", "--cached"}))
     if sub == "sparse-checkout":
-        found = _git_positionals(args, frozenset({"--cone", "--no-cone", "--sparse-index"}))
-        return bool(found) and found[0] in {"init", "set"}
+        return _sparse_checkout_verb(args) in _SPARSE_REFRESH
+    if sub == "gc":
+        return not _flag_present(args, frozenset({"--auto"}))
+    if sub == "worktree":
+        return _worktree_runs_fsmonitor(args)
+    if sub == "bisect":
+        return _bisect_checks_out(args)
+    if sub == "read-tree":
+        return _read_tree_runs_fsmonitor(args)
+    if sub == "maintenance":
+        return _maintenance_runs_gc(args)
     return False
 
 
@@ -1923,10 +1962,10 @@ _SWITCH_CREATE = frozenset({"-c", "--create", "-C", "--force-create"})
 def _switch_runs_fsmonitor(args: Sequence[str]) -> bool:
     """`switch -c name` stays put and does not refresh. A start-point does.
 
-    `switch --detach` updated HEAD and did not run fsmonitor.
+    Bare `switch --detach` updates HEAD and does not run fsmonitor.
+    `switch --detach <start>` does.
     """
-    if _flag_present(args, frozenset({"--detach", "-d"})):
-        return False
+    detached = _flag_present(args, frozenset({"--detach", "-d"}))
     creating = False
     extras = 0
     index = 0
@@ -1948,9 +1987,174 @@ def _switch_runs_fsmonitor(args: Sequence[str]) -> bool:
             continue
         extras += 1
         index += 1
+    if detached and extras < 1:
+        return False
     if not creating:
         return True
     return extras >= 1
+
+
+# These rewrite the index or refresh the worktree. `list` does not.
+# `--cone` and `--sparse-index` are flags, not values, so they must not
+# swallow the verb in `sparse-checkout --cone set`.
+_SPARSE_REFRESH = frozenset({"init", "set", "add", "reapply", "disable"})
+_READ_TREE_DRY = frozenset({"-n", "--dry-run"})
+_WORKTREE_VALUE = frozenset({"-b", "-B", "--reason"})
+
+
+def _sparse_checkout_verb(args: Sequence[str]) -> str:
+    found = _git_positionals(args, frozenset())
+    return found[0] if found else ""
+
+
+def _worktree_action(args: Sequence[str]) -> str:
+    """The worktree subcommand. Flags that take a value are not the action."""
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            rest = args[index + 1 :]
+            return _plain(rest[0]) if rest else ""
+        name, eq, _value = word.partition("=")
+        if name in _WORKTREE_VALUE and not eq:
+            index += 2
+            continue
+        if word.startswith("-") and word != "-":
+            index += 1
+            continue
+        return _plain(word)
+    return ""
+
+
+def _worktree_runs_fsmonitor(args: Sequence[str]) -> bool:
+    """`add` refreshes when it checks out. `move` and `remove` do too.
+
+    `add --no-checkout` and `list` do not.
+    """
+    action = _worktree_action(args)
+    if action == "add":
+        return _worktree_add_checks_out(args)
+    return action in {"move", "remove"}
+
+
+def _worktree_writes_index(args: Sequence[str]) -> bool:
+    """`add` writes the index when it checks out. `remove` does too.
+
+    `move` refreshed the worktree and did not run `post-index-change`.
+    """
+    action = _worktree_action(args)
+    if action == "add":
+        return _worktree_add_checks_out(args)
+    return action == "remove"
+
+
+def _bisect_verb(args: Sequence[str]) -> str:
+    found = _git_positionals(args, frozenset({"-b", "--bad", "--good", "--term-old", "--term-new"}))
+    return found[0] if found else ""
+
+
+def _read_tree_dry_run(args: Sequence[str]) -> bool:
+    return _flag_present(args, _READ_TREE_DRY)
+
+
+def _read_tree_runs_fsmonitor(args: Sequence[str]) -> bool:
+    """`-m` and a checkout (`--reset -u`, `--prefix -u`) refresh.
+
+    A bare `read-tree HEAD`, `--empty`, and `-n` do not. `-u` alone is
+    rejected by git before it refreshes.
+    """
+    if _read_tree_dry_run(args):
+        return False
+    if _flag_present(args, frozenset({"-m", "--merge"})):
+        return True
+    return _flag_present(args, frozenset({"-u"})) and _flag_present(
+        args, frozenset({"--reset", "--prefix"})
+    )
+
+
+def _maintenance_tasks(args: Sequence[str]) -> Optional[set]:
+    """Tasks named by `maintenance run`. `{"*"}` is the default set.
+
+    None when this is not `maintenance run`.
+    """
+    if not args or _plain(args[0]) != "run":
+        return None
+    tasks: List[str] = []
+    index = 1
+    while index < len(args):
+        word = args[index]
+        name, eq, value = word.partition("=")
+        if name == "--task":
+            chosen = value if eq else (args[index + 1] if index + 1 < len(args) else "")
+            if not eq:
+                index += 1
+            if chosen.strip():
+                tasks.append(_plain(chosen).strip().lower())
+        index += 1
+    if not tasks:
+        return {"*"}
+    return set(tasks)
+
+
+def _maintenance_runs_gc(args: Sequence[str]) -> bool:
+    """The default `maintenance run` and `--task=gc` refresh the worktree.
+
+    `--task=pack-refs` updates refs and does not run fsmonitor. A named
+    task other than `gc` does not either.
+    """
+    tasks = _maintenance_tasks(args)
+    if tasks is None:
+        return False
+    return "*" in tasks or "gc" in tasks
+
+
+def _maintenance_updates_refs(args: Sequence[str]) -> bool:
+    """Default `maintenance run`, `--task=gc`, and `--task=pack-refs` write refs.
+
+    `--task=loose-objects`, `incremental-repack`, `commit-graph`, and
+    `prefetch` were proved not to.
+    """
+    tasks = _maintenance_tasks(args)
+    if tasks is None:
+        return False
+    if "*" in tasks:
+        return True
+    return bool(tasks & {"gc", "pack-refs"})
+
+
+def _set_head_queries(args: Sequence[str]) -> bool:
+    """`set-head -a` / `--auto` asks the remote. `-d` and a named branch do not."""
+    if _flag_present(args, frozenset({"-d", "--delete"})):
+        return False
+    return _flag_present(args, frozenset({"-a", "--auto"}))
+
+
+def _submodule_update_commands(words: Sequence[str], config: Dict[str, str]) -> List[str]:
+    """Shell commands `submodule.<name>.update` runs for `git submodule update`.
+
+    The value has to start with `!`. `--checkout`, `--rebase`, and `--merge`
+    replace that command. `--remote` still runs it after the fetch. A
+    submodule that is already at the recorded commit does not run it; the
+    guard does not compare the two commits.
+    """
+    if _git_subcommand(words) != "submodule":
+        return []
+    args = _git_args(words)
+    if _git_positionals(args, frozenset({"--reference", "--depth", "--jobs", "-j"}))[:1] != ["update"]:
+        return []
+    if _flag_present(args, frozenset({"--checkout", "--rebase", "--merge"})):
+        return []
+    found: List[str] = []
+    for key, value in config.items():
+        if not (key.startswith("submodule.") and key.endswith(".update")):
+            continue
+        text = value.strip()
+        if not text.startswith("!"):
+            continue
+        body = text[1:].strip()
+        if body:
+            found.append(body)
+    return found
 
 
 def _gpg_sign_requested(args: Sequence[str]) -> Optional[bool]:
@@ -2156,7 +2360,8 @@ def _remote_uses_ssh(words: Sequence[str], config: Dict[str, str]) -> bool:
 
     A path or `file://` remote does not. `show -n` does not query. `prune -n`
     still contacts the remote. A bare `git remote` and `git remote show`
-    with no name do not.
+    with no name do not. `set-head -a` / `--auto` does. A named branch and
+    `set-head -d` do not.
     """
     if _git_subcommand(words) != "remote":
         return False
@@ -2186,7 +2391,10 @@ def _remote_uses_ssh(words: Sequence[str], config: Dict[str, str]) -> bool:
         index += 1
     if action == "show" and _flag_present(args, frozenset({"-n"})):
         return False
-    if action == "update":
+    if action == "set-head" and names and _set_head_queries(args):
+        # `--auto` / `-a` asks that one remote. A named branch and `-d` do not.
+        chosen = [names[0]]
+    elif action == "update":
         chosen = names or [
             key.split(".")[1]
             for key, value in config.items()
@@ -2780,6 +2988,7 @@ def _triggered_git_commands(
     ext = _ext_command(words, config, assignments, parent_env, default_remote)
     if ext:
         found.append(ext)
+    found.extend(_submodule_update_commands(words, config))
     return found
 
 

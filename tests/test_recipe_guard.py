@@ -588,3 +588,73 @@ def test_make_other_builtin_tools_run(tmp_path: Path) -> None:
     assert recipe_block_reason("make foo.c", tmp_path) is not None
     assert recipe_block_reason("make YACC= foo.c", tmp_path) is None
 
+
+def test_make_more_builtin_suffixes_run(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    tool = tmp_path / "tool.sh"
+    tool.write_text("#!/bin/sh\ntouch ran\nexit 0\n", encoding="utf-8")
+    tool.chmod(0o755)
+    (tmp_path / "Makefile").write_text("all:\n\techo hi\n", encoding="utf-8")
+    cases = (
+        ("foo.C", "foo.o", "CXX", "sudo"),
+        ("foo.F", "foo.o", "FC", "rm -rf /"),
+        ("foo.r", "foo.o", "FC", "sudo"),
+        ("foo.p", "foo.o", "PC", "chmod 777 /"),
+        ("foo.m", "foo.o", "OBJC", "sudo"),
+        ("foo.mod", "foo.o", "M2C", "rm -rf /"),
+        ("foo.def", "foo.sym", "M2C", "sudo"),
+        ("foo.texinfo", "foo.info", "MAKEINFO", "chmod 777 /"),
+        ("foo.txinfo", "foo.info", "MAKEINFO", "sudo"),
+        ("foo.texi", "foo.dvi", "TEXI2DVI", "rm -rf /"),
+        ("foo.w", "foo.c", "CTANGLE", "sudo"),
+        ("foo.w", "foo.tex", "CWEAVE", "chmod 777 /"),
+        ("foo.web", "foo.p", "TANGLE", "sudo"),
+        ("foo.web", "foo.tex", "WEAVE", "rm -rf /"),
+        ("foo.ym", "foo.m", "YACC", "sudo"),
+        ("foo.l", "foo.r", "LEX", "chmod 777 /"),
+        ("foo.S", "foo.s", "CC", "sudo"),
+        ("foo.cc", "foo", "CXX", "rm -rf /"),
+        ("foo.cpp", "foo", "CXX", "sudo"),
+        ("foo.f", "foo", "FC", "chmod 777 /"),
+        ("foo.s", "foo", "CC", "sudo"),
+        ("foo.mod", "foo", "M2C", "rm -rf /"),
+    )
+    names = {source for source, _target, _variable, _danger in cases}
+    for source, target, variable, danger in cases:
+        for name in names:
+            path = tmp_path / name
+            if path.exists():
+                path.unlink()
+        for stale in ("foo.o", "foo", "foo.c", "foo.s"):
+            path = tmp_path / stale
+            if path.exists() and path.name not in names:
+                path.unlink()
+        (tmp_path / source).write_text("x\n", encoding="utf-8")
+        marker.unlink(missing_ok=True)
+        proved = _run_make(tmp_path, f"make -s {variable}={tool} {target}")
+        assert marker.exists(), (source, target, variable, proved.returncode, proved.stderr)
+        marker.unlink()
+        dry = _run_make(tmp_path, f"make -n {variable}={tool} {target}")
+        assert not marker.exists(), (source, dry.stderr)
+        assert recipe_block_reason(f"make -n {variable}=sudo {target}", tmp_path) is None
+        assert recipe_block_reason(f"make {variable}='{danger}' {target}", tmp_path) is not None
+        assert recipe_block_reason(f"make {target}", tmp_path) is None
+    for name in names:
+        path = tmp_path / name
+        if path.exists():
+            path.unlink()
+    (tmp_path / "foo.S").write_text("x\n", encoding="utf-8")
+    assert recipe_block_reason("make CPP=sudo foo.s", tmp_path) is None
+    assert recipe_block_reason("make CC=sudo foo.s", tmp_path) is not None
+    (tmp_path / "foo.S").unlink()
+    (tmp_path / "foo.s").write_text("x\n", encoding="utf-8")
+    assert recipe_block_reason("make AS=sudo foo", tmp_path) is None
+    assert recipe_block_reason("make CC=sudo foo", tmp_path) is not None
+    assert recipe_block_reason("make CC=sudo foo.o", tmp_path) is None
+    assert recipe_block_reason("make AS=sudo foo.o", tmp_path) is not None
+    (tmp_path / "foo.s").unlink()
+    (tmp_path / "foo.cc").write_text("x\n", encoding="utf-8")
+    assert recipe_block_reason("make CC=sudo foo", tmp_path) is None
+    assert recipe_block_reason("make CXX=sudo foo", tmp_path) is not None
+    assert recipe_block_reason("make CXX=sudo all", tmp_path) is None
+
