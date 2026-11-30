@@ -6476,3 +6476,149 @@ def test_cmake_c_checks_and_install_script_run(tmp_path: Path) -> None:
     (build / "cmake_install.cmake").write_text(generated, encoding="utf-8")
     assert launch_block_reason("cmake --install build", src) is not None
     assert launch_block_reason("cmake --build build", src) is None
+
+
+def test_cmake_configure_and_build_run_the_language_compiler(tmp_path: Path) -> None:
+    """Configuring C or C++ runs CC/CXX or -D CMAKE_<LANG>_COMPILER.
+
+    A cache that already names that compiler does not run it again. The
+    environment variable CMAKE_C_COMPILER does not. `cmake -E` and `cmake -P`
+    do not. `cmake --build` runs the cached compiler only for a target that
+    compiles that language.
+    """
+    import shutil
+
+    if shutil.which("cmake") is None or shutil.which("cc") is None:
+        return
+    src = tmp_path / "src"
+    src.mkdir()
+    cc = src / "cc.sh"
+    cxx = src / "cxx.sh"
+    c_ran = src / "c-ran"
+    cxx_ran = src / "cxx-ran"
+    _marker_script(cc, c_ran, body="exit 0")
+    _marker_script(cxx, cxx_ran, body="exit 0")
+
+    def lists(body: str) -> None:
+        (src / "CMakeLists.txt").write_text(body, encoding="utf-8")
+
+    def fresh(name: str) -> Path:
+        path = src / name
+        if path.exists():
+            shutil.rmtree(path)
+        return path
+
+    lists("cmake_minimum_required(VERSION 3.16)\nproject(p C)\n")
+    build = fresh("c-only")
+    proved = _run(["cmake", "-S", str(src), "-B", str(build)], src, env={"CC": str(cc)}, timeout=60)
+    assert c_ran.exists(), proved.stderr
+    c_ran.unlink()
+    missed = _run(["cmake", "-S", str(src), "-B", str(build)], src, env={"CXX": str(cxx)}, timeout=60)
+    assert not cxx_ran.exists() and not c_ran.exists(), missed.stderr
+    assert launch_block_reason(f"CC={cc} cmake -S . -B c-only", src) is None
+    assert launch_block_reason("CC=sudo cmake -S . -B fresh-c", src) is not None
+    assert launch_block_reason("CXX=sudo cmake -S . -B fresh-c", src) is None
+    assert launch_block_reason("CXX='chmod 777 /' cmake -S . -B fresh-c", src) is None
+    other = fresh("c-forced")
+    c_ran.unlink(missing_ok=True)
+    forced = _run(
+        ["cmake", f"-DCMAKE_C_COMPILER={cc}", "-S", str(src), "-B", str(other)],
+        src,
+        env={"CC": str(cxx)},
+        timeout=60,
+    )
+    assert c_ran.exists() and not cxx_ran.exists(), forced.stderr
+    assert launch_block_reason("cmake -DCMAKE_C_COMPILER=sudo -S . -B fresh-c", src) is not None
+    assert launch_block_reason(f"CC=sudo cmake -E echo ok", src) is None
+    (src / "script.cmake").write_text("message(STATUS ok)\n", encoding="utf-8")
+    assert launch_block_reason("CC=sudo cmake -P script.cmake", src) is None
+    # The environment name CMAKE_C_COMPILER is not the compiler cmake runs.
+    env_only = fresh("c-env")
+    c_ran.unlink(missing_ok=True)
+    ignored = _run(
+        ["cmake", "-S", str(src), "-B", str(env_only)],
+        src,
+        env={"CMAKE_C_COMPILER": str(cc), "CC": "cc"},
+        timeout=60,
+    )
+    assert ignored.returncode == 0 and not c_ran.exists(), ignored.stderr
+    assert launch_block_reason("CMAKE_C_COMPILER=sudo cmake -S . -B fresh-c", src) is None
+
+    lists(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(p)\n"
+        "enable_language(CXX)\n"
+    )
+    both = fresh("both")
+    c_ran.unlink(missing_ok=True)
+    cxx_ran.unlink(missing_ok=True)
+    proved = _run(
+        ["cmake", "-S", str(src), "-B", str(both)],
+        src,
+        env={"CC": str(cc), "CXX": str(cxx)},
+        timeout=60,
+    )
+    assert c_ran.exists() and cxx_ran.exists(), proved.stderr
+    assert launch_block_reason("CC=sudo cmake -S . -B fresh-both", src) is not None
+    assert launch_block_reason("CXX='rm -rf /' cmake -S . -B fresh-both", src) is not None
+    lists("cmake_minimum_required(VERSION 3.16)\nproject(p NONE)\n")
+    none = fresh("none")
+    c_ran.unlink()
+    cxx_ran.unlink()
+    skipped = _run(
+        ["cmake", "-S", str(src), "-B", str(none)],
+        src,
+        env={"CC": str(cc), "CXX": str(cxx)},
+        timeout=60,
+    )
+    assert not c_ran.exists() and not cxx_ran.exists(), skipped.stderr
+    assert launch_block_reason("CC=sudo cmake -S . -B fresh-none", src) is None
+    assert launch_block_reason("CXX=sudo cmake -S . -B fresh-none", src) is None
+
+    lists(
+        "cmake_minimum_required(VERSION 3.16)\n"
+        "project(p C)\n"
+        "add_executable(hello hello.c)\n"
+        "add_custom_target(noise COMMAND ${CMAKE_COMMAND} -E echo hi)\n"
+    )
+    (src / "hello.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+    cached = fresh("cached")
+    configured = _run(["cmake", "-S", str(src), "-B", str(cached)], src, timeout=60)
+    assert configured.returncode == 0, configured.stderr
+    c_ran.unlink(missing_ok=True)
+    again = _run(["cmake", "-S", str(src), "-B", str(cached)], src, env={"CC": str(cc)}, timeout=60)
+    assert again.returncode == 0 and not c_ran.exists(), again.stderr
+    assert launch_block_reason("CC=sudo cmake -S . -B cached", src) is None
+    changed = _run(
+        ["cmake", f"-DCMAKE_C_COMPILER={cc}", "-S", str(src), "-B", str(cached)],
+        src,
+        timeout=60,
+    )
+    assert c_ran.exists(), changed.stderr
+    c_ran.unlink()
+    same = _run(
+        ["cmake", f"-DCMAKE_C_COMPILER={cc}", "-S", str(src), "-B", str(cached)],
+        src,
+        timeout=60,
+    )
+    assert not c_ran.exists(), same.stderr
+    assert launch_block_reason(f"cmake -DCMAKE_C_COMPILER={cc} -S . -B cached", src) is None
+    assert launch_block_reason("cmake -DCMAKE_C_COMPILER=sudo -S . -B cached", src) is not None
+    built = _run(["cmake", "--build", str(cached)], src, timeout=60)
+    assert c_ran.exists(), built.stderr
+    c_ran.unlink()
+    noise = _run(["cmake", "--build", str(cached), "--target", "noise"], src, timeout=60)
+    assert noise.returncode == 0 and not c_ran.exists(), noise.stderr
+    cache = (cached / "CMakeCache.txt").read_text(encoding="utf-8")
+    lines = []
+    for line in cache.splitlines():
+        if line.startswith("CMAKE_C_COMPILER:") and "=" in line:
+            kind = line.split("=", 1)[0]
+            lines.append(f"{kind}=sudo")
+        else:
+            lines.append(line)
+    (cached / "CMakeCache.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert launch_block_reason("cmake --build cached", src) is not None
+    assert launch_block_reason("cmake --build cached --target hello", src) is not None
+    assert launch_block_reason("cmake --build cached --target noise", src) is None
+    assert launch_block_reason("cmake -E echo ok", src) is None

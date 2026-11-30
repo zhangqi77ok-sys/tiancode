@@ -18,7 +18,10 @@ playbook task (`command` / `shell` / `raw` / `script`, including
 alias, and Cargo's `rustc` / `rustdoc` programs are read the same way.
 `TAR_OPTIONS`, a cgo `CC`/`CXX`, `CARGO_TARGET_<triple>_RUNNER`, a
 CMake `--build` custom command, and a C compiler or linker launcher in
-the CMake cache are read the same way. A symlink is not followed.
+the CMake cache are read the same way. Configuring a C or C++
+project also runs `CC` / `CXX` or `CMAKE_<LANG>_COMPILER`, and
+`cmake --build` runs the compiler recorded in the cache when that
+language is compiled. A symlink is not followed.
 This is not a language parser, and it does not start the tool to ask it.
 """
 
@@ -173,7 +176,7 @@ def _reason_for(
         # letters are not perl switches.
         return _perl_reason(["perl"], assignments, cwd, root, parent)
     if program == "cmake":
-        return _cmake_reason(words, cwd, root)
+        return _cmake_reason(words, assignments, cwd, root, parent)
     if program == "cpack":
         return _cpack_reason(words, cwd, root)
     if program == "cargo":
@@ -2735,7 +2738,13 @@ def _directory_has_cxx(directory: Path) -> bool:
     return any(path.suffix in _CXX_SUFFIXES and path.is_file() for path in names)
 
 
-def _cmake_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
+def _cmake_reason(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
 
     if any(word.split("=", 1)[0] == "--build" for word in words[1:]):
@@ -2759,6 +2768,212 @@ def _cmake_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional[str]:
             rendered = " ".join(_cmake_expand(part) for part in argv)
             if is_dangerous_command(rendered):
                 return "CMake execute_process 含高危命令，已拒绝执行"
+    if not _cmake_is_configure(words):
+        return None
+    return _cmake_configure_compiler_reason(words, assignments, cwd, root, parent)
+
+
+def _cmake_is_configure(words: Sequence[str]) -> bool:
+    """True when this cmake invocation configures a project and can run a compiler.
+
+    `-P`, `-E`, `--help`, and `--version` do not identify a compiler.
+    `--build` and `--install` are handled before this is called.
+    """
+    for word in words[1:]:
+        name = word.split("=", 1)[0]
+        if name in _CMAKE_SKIP or name == "-P":
+            return False
+    return True
+
+
+def _cmake_definitions(words: Sequence[str]) -> Dict[str, str]:
+    """The last `-D` value of each variable. A typed `-DNAME:FILEPATH=value` keeps the name."""
+    chosen: Dict[str, str] = {}
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if name == "-D" or (name.startswith("-D") and name != "-D"):
+            if name == "-D" and eq:
+                raw = value
+                index += 1
+            elif name == "-D" and index + 1 < len(words):
+                raw = words[index + 1]
+                index += 2
+            elif name.startswith("-D") and name != "-D":
+                raw = name[2:] + (("=" + value) if eq else "")
+                index += 1
+            else:
+                index += 1
+                continue
+            key, sep, payload = raw.partition("=")
+            key = key.split(":", 1)[0].strip()
+            if sep and key:
+                chosen[key] = payload
+            continue
+        index += 1
+    return chosen
+
+
+def _cmake_source_and_build(words: Sequence[str]) -> Tuple[str, str]:
+    """`(source, build)` directories. A missing `-B` is the working directory."""
+    source = ""
+    build = ""
+    positionals: List[str] = []
+    index = 1
+    while index < len(words):
+        word = words[index]
+        name, eq, value = word.partition("=")
+        if word == "--":
+            positionals.extend(words[index + 1 :])
+            break
+        if word.startswith("-"):
+            payload = value if eq else ""
+            takes = name in _CMAKE_VALUES and not eq
+            if takes and index + 1 < len(words):
+                payload = words[index + 1]
+                index += 2
+            else:
+                index += 1
+            if name == "-S" and payload:
+                source = payload
+            elif name == "-B" and payload:
+                build = payload
+            continue
+        positionals.append(word)
+        index += 1
+    if not source:
+        source = positionals[0] if positionals else "."
+    if not build:
+        build = "."
+    return source, build
+
+
+def _compiler_spawn_reason(raw: str, cwd: Path, root: Path, what: str) -> Optional[str]:
+    """Refuse a compiler cmake will exec, without refusing a system symlink.
+
+    `/usr/bin/cc` is a symlink on this machine and is the compiler cmake
+    records. Following it is not this check. A symlink inside the workspace
+    is refused. A script body is read. A binary is left alone.
+    """
+    from tiancode.core.path_safety import is_shared_hardlink
+    from tiancode.tools.execution import is_dangerous_command
+
+    text = raw.strip()
+    if not text:
+        return None
+    if is_dangerous_command(text):
+        return f"{what}会执行高危命令，已拒绝执行"
+    path = _resolve(cwd, text.split()[0])
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or is_shared_hardlink(path):
+        if _placed_under(root, path):
+            return f"{what}是符号链接，已拒绝执行"
+        return None
+    if not _executable(path):
+        return None
+    try:
+        with path.open("rb") as handle:
+            if b"\x00" in handle.read(1024):
+                return None
+    except OSError:
+        if _placed_under(root, path):
+            return f"{what}无法作为普通文件读取，已拒绝执行"
+        return None
+    body, err = _read_trusted(path)
+    if err:
+        if _placed_under(root, path):
+            return f"{what}无法作为普通文件读取，已拒绝执行"
+        return None
+    if body and _text_runs_danger(body):
+        return f"{what}会执行高危命令，已拒绝执行"
+    return None
+
+
+def _same_compiler(left: str, right: str, cwd: Path) -> bool:
+    """True when both strings name the compiler cmake already cached."""
+    if left.strip() == right.strip():
+        return True
+    left_path = _resolve(cwd, left.strip().split()[0] if left.strip() else "")
+    right_path = _resolve(cwd, right.strip().split()[0] if right.strip() else "")
+    try:
+        return bool(
+            left_path.exists()
+            and right_path.exists()
+            and left_path.resolve() == right_path.resolve()
+        )
+    except OSError:
+        return False
+
+
+def _cmake_configure_compiler_reason(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    cwd: Path,
+    root: Path,
+    parent: Dict[str, str],
+) -> Optional[str]:
+    """Refuse the C or C++ compiler a configure would actually execute.
+
+    A fresh build directory runs `CC` or `-DCMAKE_C_COMPILER`, and the same
+    for C++, for every language the top-level list enables. `project()` with
+    no languages enables both. `NONE` enables neither. `-D` wins over the
+    environment. A cache that already names the same compiler does not run
+    it again, and a reconfigure without `-D` ignores `CC` / `CXX`.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    source_raw, build_raw = _cmake_source_and_build(words)
+    source = _resolve(cwd, source_raw)
+    build = _resolve(cwd, build_raw)
+    if source.is_symlink() or not _within(root, source):
+        return "CMake 源目录越出工作区或是符号链接，已拒绝执行"
+    if build.is_symlink() or not _within(root, build):
+        return "CMake 构建目录越出工作区或是符号链接，已拒绝执行"
+    lists = source / "CMakeLists.txt"
+    if not lists.exists() and not lists.is_symlink():
+        return None
+    text, error = _read_trusted(lists)
+    if error == "link":
+        return "CMakeLists.txt 是符号链接，已拒绝执行"
+    if error or text is None:
+        return "CMakeLists.txt 无法作为普通文件读取，已拒绝执行"
+    _names, _subs, languages = _cmake_active_projects(text)
+    if not languages:
+        return None
+    cache_path = build / "CMakeCache.txt"
+    cached = ""
+    if cache_path.exists() or cache_path.is_symlink():
+        cached, cache_error = _read_trusted(cache_path)
+        if cache_error == "link":
+            return "CMake 缓存是符号链接，已拒绝执行"
+        if cache_error:
+            return "CMake 缓存无法作为普通文件读取，已拒绝执行"
+        cached = cached or ""
+    definitions = _cmake_definitions(words)
+    for label, env_name, cache_key in (
+        ("C", "CC", "CMAKE_C_COMPILER"),
+        ("C++", "CXX", "CMAKE_CXX_COMPILER"),
+    ):
+        lang = "C" if label == "C" else "CXX"
+        if lang not in languages:
+            continue
+        forced = definitions[cache_key] if cache_key in definitions else None
+        if cached:
+            if forced is None:
+                continue
+            previous = _cmake_cache_value(cached, cache_key)
+            if previous and _same_compiler(forced, previous, cwd):
+                continue
+            chosen = forced
+        else:
+            chosen = forced if forced is not None else _env_override(env_name, assignments, parent)
+        if not chosen or not str(chosen).strip():
+            continue
+        reason = _compiler_spawn_reason(str(chosen), cwd, root, f"CMake 的 {label} 编译器")
+        if reason:
+            return reason
     return None
 
 
@@ -2893,6 +3108,7 @@ def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional
             "CMAKE_C_COMPILER_LAUNCHER",
             "CMAKE_C_LINKER_LAUNCHER",
             _CMAKE_C_CHECKS,
+            "CMAKE_C_COMPILER",
         ),
         (
             "C++",
@@ -2900,15 +3116,21 @@ def _cmake_build_reason(words: Sequence[str], cwd: Path, root: Path) -> Optional
             "CMAKE_CXX_COMPILER_LAUNCHER",
             "CMAKE_CXX_LINKER_LAUNCHER",
             _CMAKE_CXX_CHECKS,
+            "CMAKE_CXX_COMPILER",
         ),
     )
-    for label, suffixes, launch_key, link_key, checks in languages:
+    for label, suffixes, launch_key, link_key, checks, compiler_key in languages:
         launcher = _cmake_cache_value(cache, launch_key)
         linker = _cmake_cache_value(cache, link_key)
         tools = [_cmake_cache_value(cache, key) for key in checks]
+        compiles, links = _cmake_lang_build(text, targets, suffixes)
+        compiler = _cmake_cache_value(cache, compiler_key)
+        if compiles and compiler:
+            reason = _compiler_spawn_reason(compiler, cwd, root, f"CMake 的 {label} 编译器")
+            if reason:
+                return reason
         if not launcher and not linker and not any(tools):
             continue
-        compiles, links = _cmake_lang_build(text, targets, suffixes)
         if compiles and launcher and is_dangerous_command(launcher):
             return f"CMake 的 {label} 编译启动器会执行高危命令，已拒绝执行"
         if links and linker and is_dangerous_command(linker):
@@ -4035,7 +4257,7 @@ def _cmake_project_dirs(path: Path, *, depth: int = 0, seen: Optional[set] = Non
         return []
     seen.add(key)
     directory = path.parent
-    names, subs = _cmake_active_projects(text)
+    names, subs, _languages = _cmake_active_projects(text)
     found = [(name, directory) for name in names]
     for raw in subs:
         if not raw or raw.startswith(("$", "-")) or "{{" in raw:
@@ -4049,16 +4271,53 @@ def _cmake_project_dirs(path: Path, *, depth: int = 0, seen: Optional[set] = Non
     return found
 
 
-def _cmake_active_projects(text: str) -> Tuple[List[str], List[str]]:
-    """Project names and subdirectory paths outside a proved-dead `if`.
+_CMAKE_LANGS = frozenset({"C", "CXX"})
+_CMAKE_PROJECT_SKIP = frozenset({"VERSION", "DESCRIPTION", "HOMEPAGE_URL", "COMPAT_VERSION"})
+
+
+def _cmake_project_languages(body: str) -> set:
+    """Languages one live `project()` enables.
+
+    A bare `project(name)` enables C and C++. `NONE` and `LANGUAGES NONE`
+    enable neither. `VERSION` and `DESCRIPTION` are not language names.
+    """
+    tokens = _cmake_tokens(body)
+    if not tokens:
+        return set()
+    langs: List[str] = []
+    saw_keyword = False
+    index = 1
+    while index < len(tokens):
+        upper = tokens[index].upper()
+        index += 1
+        if upper in _CMAKE_PROJECT_SKIP and index < len(tokens):
+            index += 1
+            continue
+        if upper == "LANGUAGES":
+            saw_keyword = True
+            continue
+        langs.append(upper)
+    if not langs and not saw_keyword:
+        return set(_CMAKE_LANGS)
+    return {lang for lang in langs if lang in _CMAKE_LANGS}
+
+
+def _cmake_enable_languages(body: str) -> set:
+    return {token.upper() for token in _cmake_tokens(body) if token.upper() in _CMAKE_LANGS}
+
+
+def _cmake_active_projects(text: str) -> Tuple[List[str], List[str], set]:
+    """Project names, subdirectory paths, and enabled C/C++ languages.
 
     `if(FALSE)`, `if(0)`, and `if(OFF)` skip the then-branch. Their `else()`
     runs. `if(TRUE)` and `if(NOT FALSE)` run the then-branch. Any other
     condition is treated as live so a hidden `project()` is not missed.
+    Languages come from `project()` and `enable_language()` in this file.
     """
     cleaned = _strip_cmake_comments(text)
     names: List[str] = []
     subs: List[str] = []
+    languages: set = set()
     frames: List[Tuple[bool, str]] = []
     index = 0
     limit = len(cleaned)
@@ -4121,12 +4380,15 @@ def _cmake_active_projects(text: str) -> Tuple[List[str], List[str]]:
             name = _cmake_first_arg(body)
             if name:
                 names.append(name)
+            languages.update(_cmake_project_languages(body))
+        elif not dead() and word == "enable_language":
+            languages.update(_cmake_enable_languages(body))
         elif not dead() and word == "add_subdirectory":
             raw = _cmake_first_arg(body)
             if raw:
                 subs.append(raw)
         index = end
-    return names, subs
+    return names, subs, languages
 
 
 def _cmake_first_arg(body: str) -> str:
