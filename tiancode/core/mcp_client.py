@@ -31,6 +31,19 @@ from tiancode.core.mcp_discovery import (
     discover_tianshell_mcp,
     resolve_tianshell_runtime_path,
 )
+from tiancode.core.pkg_manager_flags import (
+    _MANAGER_ALIASES,
+    _NPM_ALIASES,
+    _NPM_SHORT_VALUES,
+    _NPM_VALUE_FLAGS,
+    _PNPM_ALIASES,
+    _PNPM_LONG_VALUES,
+    _PNPM_SHORT_VALUES,
+    _YARN_ALIASES,
+    _YARN_VALUE_FLAGS,
+    _canonicalize_manager,
+    _unwrap_corepack,
+)
 
 __all__ = [
     "HttpMcpTransport",
@@ -219,11 +232,6 @@ _PACKAGE_LAUNCHERS = frozenset({"npx", "npm", "pnpm", "yarn", "bunx", "uvx"})
 _PNPM_VALUE_FLAGS = frozenset({
     "--dir", "--filter", "--prefix", "--cwd", "--config", "-C", "-F",
 })
-_YARN_VALUE_FLAGS = frozenset({
-    "--cwd", "--cache-folder", "--global-folder", "--link-folder", "--modules-folder",
-    "--mutex", "--network-concurrency", "--network-timeout", "--https-proxy", "--proxy",
-    "--otp", "--preferred-cache-folder", "--registry", "--use-yarnrc",
-})
 _BUN_VALUE_FLAGS = frozenset({"--cwd", "--config", "--backend"})
 # These write node_modules and run lifecycle scripts from the repo or the package.
 _DEPENDENCY_SUBCOMMANDS = frozenset({
@@ -235,113 +243,6 @@ _DEPENDENCY_SUBCOMMANDS = frozenset({
 # package.json. The command word itself is not `run`.
 _LIFECYCLE_COMMANDS = frozenset({"pack", "publish", "version"})
 _SCRIPT_COMMANDS = frozenset({"run", "test", "start", "stop", "restart"})
-# npm abbreviations from npm's own cmd-list. `run-script`, `rum`, and `urn`
-# are `run`. `t` and `tst` are `test`. `rb` is `rebuild`. `it` installs and
-# then runs the test script. A value such as `--prefix pkg` is not the command.
-_NPM_ALIASES = {
-    "run-script": "run",
-    "rum": "run",
-    "urn": "run",
-    "t": "test",
-    "tst": "test",
-    "add": "install",
-    "i": "install",
-    "in": "install",
-    "ins": "install",
-    "inst": "install",
-    "insta": "install",
-    "instal": "install",
-    "isnt": "install",
-    "isnta": "install",
-    "isntal": "install",
-    "isntall": "install",
-    "it": "install-test",
-    "cit": "install-ci-test",
-    "clean-install-test": "install-ci-test",
-    "sit": "install-ci-test",
-    "clean-install": "ci",
-    "ic": "ci",
-    "install-clean": "ci",
-    "isntall-clean": "ci",
-    "unlink": "uninstall",
-    "remove": "uninstall",
-    "rm": "uninstall",
-    "r": "uninstall",
-    "un": "uninstall",
-    "rb": "rebuild",
-    "ln": "link",
-    "up": "update",
-    "upgrade": "update",
-    "udpate": "update",
-    "ddp": "dedupe",
-    "x": "exec",
-    "verison": "version",
-}
-# pnpm uses the same script aliases, and an unknown word is `pnpm run` or,
-# when no script has that name, `pnpm exec` of a local bin.
-_PNPM_ALIASES = {
-    "run-script": "run",
-    "t": "test",
-    "tst": "test",
-    "i": "install",
-    "it": "install-test",
-    "ln": "link",
-    "rb": "rebuild",
-    "rm": "uninstall",
-    "un": "uninstall",
-    "uni": "uninstall",
-    "remove": "uninstall",
-    "up": "update",
-    "upgrade": "update",
-    "ic": "ci",
-    "clean-install": "ci",
-    "install-clean": "ci",
-    "ls": "list",
-    "la": "ll",
-    "c": "config",
-    "dislink": "unlink",
-}
-_YARN_ALIASES = {
-    "upgradeinteractive": "upgrade-interactive",
-    "generatelockentry": "generate-lock-entry",
-}
-# npm options whose next word is a value, not the subcommand. Taken from
-# npm 10's config definitions, excluding flags that can also be bare booleans
-# (`--browser`, `--color`): swallowing the following word would hide `install`.
-_NPM_VALUE_FLAGS = frozenset({
-    "--_auth", "--access", "--also", "--audit-level", "--auth-type", "--before",
-    "--ca", "--cache", "--cache-max", "--cache-min", "--cafile", "--call",
-    "--cert", "--cidr", "--cpu", "--depth", "--diff", "--diff-dst-prefix",
-    "--diff-src-prefix", "--diff-unified", "--editor", "--expect-result-count",
-    "--fetch-retries", "--fetch-retry-factor", "--fetch-retry-maxtimeout",
-    "--fetch-retry-mintimeout", "--fetch-timeout", "--git", "--globalconfig",
-    "--heading", "--https-proxy", "--include", "--init-author-email",
-    "--init-author-name", "--init-author-url", "--init-license", "--init-module",
-    "--init-version", "--init.author.email", "--init.author.name",
-    "--init.author.url", "--init.license", "--init.module", "--init.version",
-    "--install-strategy", "--key", "--libc", "--local-address", "--location",
-    "--lockfile-version", "--loglevel", "--logs-dir", "--logs-max",
-    "--maxsockets", "--message", "--node-options", "--noproxy", "--omit",
-    "--only", "--os", "--otp", "--package", "--pack-destination", "--prefix",
-    "--preid", "--provenance-file", "--proxy", "--registry",
-    "--replace-registry-host", "--save-prefix", "--sbom-format", "--sbom-type",
-    "--scope", "--script-shell", "--searchexclude", "--searchlimit",
-    "--searchopts", "--searchstaleness", "--shell", "--tag",
-    "--tag-version-prefix", "--umask", "--user-agent", "--userconfig",
-    "--viewer", "--which", "--workspace",
-})
-# Short options that take a value. npm `-C` is `--prefix`, `-w` is `--workspace`.
-_NPM_SHORT_VALUES = frozenset({"C", "w", "c", "m", "L"})
-_PNPM_LONG_VALUES = frozenset({
-    "--dir", "--filter", "--prefix", "--cwd", "--config", "--reporter",
-    "--loglevel", "--npm-path", "--use-node-version", "--workspace-concurrency",
-    "--resume-from", "--store-dir", "--cache-dir", "--modules-dir",
-    "--global-dir", "--virtual-store-dir", "--package-import-method",
-    "--node-linker", "--registry", "--https-proxy", "--proxy", "--noproxy",
-    "--userconfig", "--globalconfig", "--depth", "--filter-prod",
-    "--test-pattern", "--changed-files-ignore-pattern",
-})
-_PNPM_SHORT_VALUES = frozenset({"C", "F"})
 # These pnpm commands do not run a package.json script or a local bin.
 # Anything else is `pnpm run` or `pnpm exec`, including `pnpm wipe` and a
 # name that only exists under node_modules/.bin. `exec` is refused separately.
@@ -360,11 +261,6 @@ _YARN_SAFE_COMMANDS = frozenset({
     "outdated", "owner", "policies", "tag", "team", "upgrade-interactive",
     "upgradeInteractive", "versions", "why", "unplug",
 })
-_MANAGER_ALIASES = {
-    "npm": _NPM_ALIASES,
-    "pnpm": _PNPM_ALIASES,
-    "yarn": _YARN_ALIASES,
-}
 _PACKAGE_SPEC = re.compile(r"^@[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(?:@[A-Za-z0-9._+-]+)?$")
 _SCOPED_INSTALL = re.compile(r"^(@[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)(?:@.+)?$")
 _PLAIN_INSTALL = re.compile(r"^([A-Za-z0-9._-]+)(?:@.+)?$")
@@ -850,27 +746,6 @@ def _installed_package_error(program: str, args: List[str], base: Path) -> Optio
         if binary.is_symlink() or binary.exists():
             return "工作区 MCP 的参数会命中仓库里已安装的可执行文件，已拒绝启动"
     return None
-
-
-def _unwrap_corepack(words: List[str]) -> List[str]:
-    """Treat `corepack pnpm` as pnpm. Corepack forwards only its first argument.
-
-    `corepack pnpm@9` is pnpm. `corepack pnpx` is `pnpm dlx`. `corepack yarnpkg`
-    is yarn. `corepack --install-directory pnpm` is not a forward: the flag's
-    value is a directory, and corepack does not look past it for a program.
-    """
-    if not words or _program_name(words[0]) != "corepack" or len(words) < 2:
-        return words
-    plan = _corepack_forward_plan(words[1])
-    if plan is None:
-        return words
-    _spec, program, leading = plan
-    return [program, *leading, *words[2:]]
-
-
-def _canonicalize_manager(program: str, word: str) -> str:
-    """Map `t` to `test` and `rb` to `rebuild`. Unknown words stay as written."""
-    return _MANAGER_ALIASES.get(program, {}).get(word, word)
 
 
 def _manager_positionals(program: str, args: List[str]) -> List[str]:

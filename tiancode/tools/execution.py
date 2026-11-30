@@ -7,9 +7,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
-from langchain_core.tools import BaseTool, tool
+from typing import TYPE_CHECKING, Any, Dict, List
 from tiancode.domain.models import ExecutionResult
+
+if TYPE_CHECKING:
+    from langchain_core.tools import BaseTool
 
 DANGEROUS_PATTERNS = [
     # rm with recursive/force flags targeting whole-repo, root, home, or current directory
@@ -2055,8 +2057,9 @@ def execute_python_script(script_path: Path, work_dir: Path, timeout: int = 15) 
     return _run_managed_process([sys.executable, str(script_path)], work_dir, use_shell=False, timeout=timeout)
 
 
-def create_execution_tools(work_dir: Path, timeout: int = 30) -> List[BaseTool]:
+def create_execution_tools(work_dir: Path, timeout: int = 30) -> List["BaseTool"]:
     """Factory to create execution tools bound to work directory and timeout."""
+    from langchain_core.tools import tool
 
     @tool
     def shell(command: str) -> str:

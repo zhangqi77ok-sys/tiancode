@@ -203,7 +203,7 @@ def _scan(raw: str) -> Tuple[List[str], bool]:
             command = execution._shell_words(command)
             if not command:
                 continue
-            from tiancode.core.mcp_client import _unwrap_corepack
+            from tiancode.core.pkg_manager_flags import _unwrap_corepack
 
             command = _unwrap_corepack([_plain(word) for word in command])
             if not command:
@@ -2830,7 +2830,7 @@ def _roff_commands(
 
 def _package_exec_tail(program: str, args: Sequence[str]) -> List[str]:
     """The command after `exec`, including `pnpm m exec`. Empty when it is not exec."""
-    from tiancode.core.mcp_client import (
+    from tiancode.core.pkg_manager_flags import (
         _NPM_SHORT_VALUES,
         _NPM_VALUE_FLAGS,
         _PNPM_LONG_VALUES,
