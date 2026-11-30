@@ -15,9 +15,20 @@ process, not a file in the workspace.
 The check is a bounded reader, not a full make implementation. It does expand
 `$(call)`, `$(foreach)`, and `$(eval)` far enough to see a recipe those
 functions write, and it applies a suffix rule when the prerequisite file is
-already in the working directory. `$(wildcard)` and secondary expansion are
-not modeled. A prerequisite that is not on disk is not chased, except one
-archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
+already in the working directory. An explicit prerequisite, a pattern
+prerequisite, and an `include` line expand `$(shell)` while the file is read,
+so `make -n` still runs it even when the pattern is not the goal. Functions
+that expand their arguments do too, including `$(wildcard)`, `$(info)`,
+`$(origin)`, `$(value)`, and `$(subst)`. `$(if)`, `$(and)`, and `$(or)`
+expand only the branch that is selected. `.SECONDEXPANSION` before a rule
+expands its prerequisites again after every makefile is read. GNU make 4.3
+does that for an explicit rule this goal never builds. Make 4.4 only does it
+for a target it is about to update, including `make -n`. A pattern's
+second expansion runs when that pattern is selected, and also when make
+remakes the makefile itself (`Makefile.o` and the other built-in sources).
+`$$(shell)` on a pattern that matches neither does not run. A prerequisite
+that is not on disk is not chased,
+except one archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
 runs `AR` when that source is already present. A source that is already on
 disk is still rebuilt when it is strictly older than the built-in file that
 produces it, or when that file is itself out of date the same way. Make uses
@@ -60,10 +71,12 @@ preprocess runs `CC` first. `.S` to `.o` uses `CC`, not `CPP`.
 from __future__ import annotations
 
 import configparser
+import functools
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 _MAX_TEXT = 512_000
@@ -79,6 +92,15 @@ _SHELL_SPLIT_OPS = re.compile(r"&&|\|\||[;|\n]")
 _MAKE_RECURSE = re.compile(
     r"(?:\$\(\s*MAKE\s*\)|\$\{\s*MAKE\s*\}|\b(?:g?make|bmake)\b)\s+([A-Za-z0-9_./+-]+)"
 )
+# GNU make 4.3 expands every argument of these before the function runs.
+# A nested `$(shell)` therefore runs at read time. `if`, `and`, and `or` do not.
+_EXPAND_ARGS = frozenset({
+    "subst", "patsubst", "findstring", "filter", "filter-out", "sort",
+    "word", "words", "wordlist", "firstword", "lastword",
+    "dir", "notdir", "suffix", "basename", "addsuffix", "addprefix", "join",
+    "wildcard", "realpath", "abspath",
+    "info", "warning", "error", "origin", "flavor", "file",
+})
 
 
 @dataclass
@@ -86,6 +108,10 @@ class _Rule:
     prereqs: List[str] = field(default_factory=list)
     recipes: List[str] = field(default_factory=list)
     local: Dict[str, str] = field(default_factory=dict)
+    # Once-expanded pattern prerequisites. The second pass runs only when the
+    # pattern is actually matched. The first `$(shell)` already ran at read time.
+    prereq_text: str = ""
+    second: bool = False
 
 
 @dataclass
@@ -98,6 +124,22 @@ class _MakeFile:
     immediate_shells: List[tuple] = field(default_factory=list)
     suffix_ops: List[List[str]] = field(default_factory=list)
     default_goal: str = ""
+    command_line: Dict[str, str] = field(default_factory=dict)
+    # True after a `.SECONDEXPANSION` target. The target that defined it is not included.
+    second_on: bool = False
+    # Prerequisite text already expanded once. The second pass runs after every makefile.
+    second_texts: List[str] = field(default_factory=list)
+    # Basenames make tries to rebuild. A pattern can match `Makefile.o` and so on.
+    make_names: List[str] = field(default_factory=list)
+
+
+# Suffixes GNU make 4.3 actually searches while it remakes a makefile.
+# `%.h` and `%.lm` are in the default list and were not searched. `%.mk`
+# matches only when the makefile's own name ends in `.mk`.
+_MAKEFILE_REMAKE_SUFFIXES = (
+    ".o", ".c", ".cc", ".C", ".cpp", ".p", ".f", ".F", ".m", ".r",
+    ".s", ".S", ".mod", ".sh", ".y", ".l", ".ym", ".web", ".w",
+)
 
 
 # GNU make 4.3 built-in list. A makefile that never mentions `.SUFFIXES` still
@@ -320,12 +362,29 @@ def _expand_function(
         return _expand_foreach(rest, variables, depth, read=read, parsed=parsed, pending=pending)
     if name == "if":
         return _expand_if(rest, variables, depth, read=read, parsed=parsed, pending=pending)
+    if name in {"and", "or"}:
+        return _expand_logic(
+            rest, variables, depth, read=read, parsed=parsed, pending=pending,
+            empty_stops=name == "and",
+        )
     if name == "strip":
         expanded = _expand_make(rest, variables, depth + 1, read=read, parsed=parsed, pending=pending)
         return " ".join(expanded.split())
     if name == "value":
+        # The name is expanded, so `$(value $(shell ...))` runs the shell.
+        # A recipe still looks the name up as text: that path was not the one proved.
+        if read:
+            key = _expand_make(
+                rest, variables, depth + 1, read=True, parsed=parsed, pending=pending,
+            ).strip()
+            return variables.get(key, "")
         return variables.get(rest.strip(), "")
-    if name in {"origin", "wildcard", "eval", "file", "flavor", "error", "warning", "info"}:
+    if name in _EXPAND_ARGS:
+        if read:
+            _expand_make(rest, variables, depth + 1, read=True, parsed=parsed, pending=pending)
+            return ""
+        return "$(" + inner + ")"
+    if name == "eval":
         if read:
             return ""
         return "$(" + inner + ")"
@@ -400,6 +459,34 @@ def _expand_if(
     cond = _expand_make(parts[0], variables, depth + 1, read=read, parsed=parsed, pending=pending).strip()
     branch = parts[1] if cond and len(parts) > 1 else (parts[2] if not cond and len(parts) > 2 else "")
     return _expand_make(branch, variables, depth + 1, read=read, parsed=parsed, pending=pending)
+
+
+def _expand_logic(
+    rest: str,
+    variables: Dict[str, str],
+    depth: int,
+    *,
+    read: bool,
+    parsed: Optional["_MakeFile"],
+    pending: Optional[List[str]],
+    empty_stops: bool,
+) -> str:
+    """`$(and)` stops at an empty word. `$(or)` stops at the first word that is not.
+
+    The word is expanded before the test, so a `$(shell)` whose output is
+    empty still runs. A later word that the test skips does not.
+    """
+    chosen = ""
+    for part in _split_make_args(rest):
+        value = _expand_make(part, variables, depth + 1, read=read, parsed=parsed, pending=pending)
+        if not value.strip():
+            if empty_stops:
+                return ""
+            continue
+        chosen = value
+        if not empty_stops:
+            return chosen
+    return chosen
 
 
 def _only_expansions(line: str) -> bool:
@@ -529,7 +616,11 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
             included = False
             for prefix in ("include ", "-include ", "sinclude "):
                 if line.startswith(prefix):
-                    parsed.includes.extend(line[len(prefix) :].split())
+                    # `include $(shell ...)` runs while the line is read.
+                    # The path list stays literal; only the shell is recorded.
+                    body = line[len(prefix) :]
+                    _expand_read(body, parsed, pending)
+                    parsed.includes.extend(body.split())
                     included = True
                     break
             if included:
@@ -559,6 +650,15 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 if ";" in rest:
                     prereq_text, _, inline = rest.partition(";")
                 prereqs = prereq_text.split()
+                # Prerequisites expand at read time, including a pattern the
+                # goal never builds and including `make -n`. `$$` stays one
+                # dollar. The second pass is below, and only for a match.
+                pattern = any("%" in target for target in targets)
+                expanded = _expand_read(prereq_text, parsed, pending)
+                # Make 4.3 second-expands every explicit rule. Make 4.4 only
+                # expands a target it is about to update; those stay on the rule.
+                if parsed.second_on and not pattern and _second_expands_every_rule():
+                    parsed.second_texts.append(expanded)
                 if ".SUFFIXES" in targets:
                     # Empty prerequisites clear the list, including the defaults.
                     # A later `.SUFFIXES: .foo` adds to whatever remains.
@@ -566,13 +666,20 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 for target in targets:
                     item = parsed.rules.setdefault(target, _Rule())
                     item.prereqs = prereqs
+                    if parsed.second_on:
+                        item.prereq_text = expanded
+                        item.second = True
                     if inline.strip():
                         item.recipes.append(inline.strip())
                     if "%" in target:
                         parsed.patterns.append((target, item))
                     elif not parsed.default_goal and not target.startswith("."):
                         parsed.default_goal = target
-                rule_targets = [target for target in targets if "%" not in target]
+                if ".SECONDEXPANSION" in targets:
+                    # Rules above this line are not expanded a second time.
+                    parsed.second_on = True
+                # A pattern keeps its recipe. Make still will not build `%` as a goal.
+                rule_targets = list(targets)
                 continue
             if assigned is not None:
                 name, op, value = assigned
@@ -628,6 +735,7 @@ def _load_make_body(
     text = _owned_text(path)
     if text is None:
         return "Makefile 无法作为普通文件读取，已拒绝执行"
+    parsed.make_names.append(path.name)
     if len(text) > _MAX_TEXT:
         return "Makefile 过大，无法在执行前检查配方，已拒绝执行"
     before = list(parsed.includes)
@@ -740,6 +848,22 @@ def _recipe_text(line: str) -> str:
     while text and text[0] in "@+-":
         text = text[1:].lstrip()
     return text
+
+
+def _var_env(parsed: _MakeFile) -> Dict[str, str]:
+    """Makefile variables with the command line laid over them.
+
+    A command-line assignment replaces the file, which is how `FOO=$(shell ...)`
+    on the `make` command still runs when the prerequisite is `$(FOO)`.
+    """
+    env = dict(parsed.variables)
+    env.update(parsed.command_line)
+    return env
+
+
+def _expand_read(text: str, parsed: _MakeFile, pending: Optional[List[str]]) -> str:
+    """Expand `text` the way make does while reading, recording every `$(shell)`."""
+    return _expand_make(text, _var_env(parsed), read=True, parsed=parsed, pending=pending)
 
 
 def _note_immediate(parsed: _MakeFile, variables: Dict[str, str], bodies: Sequence[str]) -> None:
@@ -1548,6 +1672,128 @@ def _builtin_source(target: str, target_suffix: str, source_suffix: str) -> str:
     return target + source_suffix
 
 
+def _expand_deferred_shells(parsed: _MakeFile) -> None:
+    """Second expansion of explicit prerequisites, after every makefile is read.
+
+    `$$(shell)` survives the first pass and runs on this one, including a
+    target this command never builds. A pattern is not expanded here: make
+    only second-expands a pattern it actually matches.
+    """
+    for _round in range(4):
+        texts = list(parsed.second_texts)
+        parsed.second_texts.clear()
+        if not texts:
+            return
+        pending: List[str] = []
+        for text in texts:
+            _expand_read(text, parsed, pending)
+        if not pending:
+            return
+        _parse_make_lines(pending, parsed)
+
+
+@functools.lru_cache(maxsize=1)
+def _gnu_make_version() -> Optional[Tuple[int, int]]:
+    """`(major, minor)` from `make --version`, or None when it is not GNU make."""
+    try:
+        out = subprocess.run(
+            ["make", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.match(r"GNU Make (\d+)\.(\d+)", (out.stdout or "").split("\n", 1)[0])
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _second_expands_every_rule() -> bool:
+    """GNU make 4.3 second-expands rules the goal never builds. 4.4 does not."""
+    version = _gnu_make_version()
+    if version is None:
+        return True
+    return version < (4, 4)
+
+
+def _second_pattern(parsed: _MakeFile, target: str) -> None:
+    """One more expansion of a pattern that make matches.
+
+    The text was expanded once while the file was read. This pass is what
+    turns the remaining `$(shell ...)` into a command. Make uses the first
+    pattern that has a recipe and does not expand a later one.
+    """
+    rule = _pattern_rule(parsed, target)
+    if rule is None or not rule.second or not rule.prereq_text:
+        return
+    _expand_read(rule.prereq_text, parsed, [])
+
+
+def _note_used_patterns(parsed: _MakeFile, targets: Sequence[str]) -> None:
+    """Second expansion for a pattern the goal actually selects.
+
+    The first `$(shell)` already ran at read time. `make -n` and an
+    up-to-date file still take this second pass.
+    """
+    pending = [target for target in targets if target]
+    seen: set = set()
+    steps = 0
+    while pending and steps < 64:
+        steps += 1
+        target = pending.pop(0)
+        if not target or target in seen or "%" in target:
+            continue
+        seen.add(target)
+        explicit = parsed.rules.get(target)
+        if explicit is not None:
+            pending.extend(item for item in explicit.prereqs if "%" not in item)
+            if _has_recipe(explicit):
+                continue
+        _second_pattern(parsed, target)
+
+
+def _note_considered_explicit(parsed: _MakeFile, targets: Sequence[str]) -> None:
+    """Second expansion of explicit rules make 4.4 will actually update.
+
+    The goal, its prerequisites, and the makefile being rebuilt count. A rule
+    that none of those names is left alone: 4.4 does not expand it.
+    """
+    pending = [target for target in targets if target]
+    seen: set = set()
+    steps = 0
+    while pending and steps < 64:
+        steps += 1
+        target = pending.pop(0)
+        if not target or target in seen or "%" in target or "$" in target:
+            continue
+        seen.add(target)
+        rule = parsed.rules.get(target)
+        if rule is None:
+            continue
+        if rule.second and rule.prereq_text:
+            _expand_read(rule.prereq_text, parsed, [])
+            rule.second = False
+        pending.extend(
+            item for item in rule.prereqs if item and "%" not in item and "$" not in item
+        )
+
+
+def _note_makefile_patterns(parsed: _MakeFile) -> None:
+    """Second expansion while make tries to rebuild the makefile.
+
+    `make all` still matches `%.o` against `Makefile.o`, and `%.mk` against
+    a makefile named `build.mk`. A pattern that matches none of these names
+    is left alone.
+    """
+    for name in parsed.make_names:
+        _second_pattern(parsed, name)
+        for suffix in _MAKEFILE_REMAKE_SUFFIXES:
+            _second_pattern(parsed, name + suffix)
+
+
 def _check_make_targets(
     parsed: _MakeFile,
     targets: Sequence[str],
@@ -1560,6 +1806,10 @@ def _check_make_targets(
 ) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
 
+    _note_makefile_patterns(parsed)
+    _note_used_patterns(parsed, targets)
+    if not _second_expands_every_rule():
+        _note_considered_explicit(parsed, [*parsed.make_names, *targets])
     for used, body in parsed.immediate_shells:
         if is_dangerous_command(body):
             return "Makefile 在读取时会执行高危 $(shell)，已拒绝执行"
@@ -1933,6 +2183,7 @@ def _make_block(
                 break
     parsed = _MakeFile()
     parsed.variables.update(invoke.overrides)
+    parsed.command_line = dict(invoke.command_line)
     if invoke.evals:
         _parse_make_lines(invoke.evals, parsed)
     # Not the same set as the main makefile: `MAKEFILES=Makefile` is read
@@ -1961,6 +2212,7 @@ def _make_block(
         old = prior.get(name, 0)
         if old and len(rule.recipes) > old:
             rule.recipes = rule.recipes[old:]
+    _expand_deferred_shells(parsed)
     if not chosen and not parsed.immediate_shells and not any(rule.recipes for rule in parsed.rules.values()):
         if not invoke.targets:
             return None

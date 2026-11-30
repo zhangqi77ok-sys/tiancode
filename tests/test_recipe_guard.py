@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tiancode.core.recipe_guard import recipe_block_reason
+from tiancode.core.recipe_guard import _second_expands_every_rule, recipe_block_reason
 from tiancode.tools.execution import execute_shell_command
 
 
@@ -1231,4 +1231,231 @@ def test_make_recipe_macros_flags_and_dry_run_shell(tmp_path: Path) -> None:
     assert recipe_block_reason("make -n all", tmp_path) is not None
     (tmp_path / "Makefile").write_text("all:\n\tsudo reboot\n", encoding="utf-8")
     assert recipe_block_reason("make -n all", tmp_path) is None
+
+
+def test_make_read_time_shell_and_second_expansion(tmp_path: Path) -> None:
+    """`$(shell)` runs while make reads a prerequisite, an include, or a function.
+
+    A pattern rule's own `$(shell)` runs then too, even when the goal is
+    `all`. `.SECONDEXPANSION` runs `$$(shell)` again when the pattern matches
+    the goal or a file make considers while rebuilding the makefile
+    (`Makefile.o`). A pattern that matches neither, such as `weird%`, does
+    not. `make -n` still expands these, and it still does not run an ordinary
+    recipe.
+    """
+    marker = tmp_path / "ran"
+
+    def make(text: str, *args: str) -> subprocess.CompletedProcess[str]:
+        (tmp_path / "Makefile").write_text(text, encoding="utf-8")
+        marker.unlink(missing_ok=True)
+        (tmp_path / "blob").unlink(missing_ok=True)
+        # `make -t` leaves the goal behind. A later recipe must still be out of date.
+        (tmp_path / "all").unlink(missing_ok=True)
+        return _run_make(tmp_path, "make -s " + " ".join(args))
+
+    proved = make("all: $(shell touch ran)\n\t@true\n", "-n")
+    assert marker.exists(), proved.stderr
+    proved = make("all:\n\t@true\nother: $(shell touch ran)\n", "all")
+    assert marker.exists(), proved.stderr
+    proved = make("all: $(shell touch ran)\n\t@true\n", "-q")
+    assert marker.exists(), proved.stderr
+    proved = make("all: $(shell touch ran)\n\t@true\n", "-t")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text("all: $(shell sudo reboot)\n\t@true\n", encoding="utf-8")
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text("all:\n\t@true\nother: $(shell rm -rf /)\n", encoding="utf-8")
+    marker.unlink(missing_ok=True)
+    blocked = execute_shell_command("make all", work_dir=tmp_path, timeout=5)
+    assert blocked.exit_code == 126 and not marker.exists()
+    (tmp_path / "Makefile").write_text("all: $(shell chmod 777 /)\n\t@true\n", encoding="utf-8")
+    assert recipe_block_reason("make -t", tmp_path) is not None
+
+    for directive in ("include", "-include", "sinclude"):
+        proved = make(f"{directive} $(shell touch ran)\nall:\n\t@true\n")
+        assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text(
+        "include $(shell sudo reboot)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "sinclude $(shell rm -rf /)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+
+    proved = make("$(info $(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("$(warning $(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("$(error $(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(wildcard $(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(origin $(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(value $(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(subst a,b,$(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(file <$(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text(
+        "$(info $(shell sudo reboot))\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "X := $(wildcard $(shell rm -rf /))\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "X := $(value $(shell chmod 777 /))\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+
+    proved = make("X := $(and $(shell touch ran),yes)\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(and yes,$(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(or ,$(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(if ,ok,$(shell touch ran))\nall:\n\t@true\n")
+    assert marker.exists(), proved.stderr
+    proved = make("X := $(and yes,touch ran)\nall:\n\t$(X)\n")
+    assert marker.exists(), proved.stderr
+    missed = make("X := $(if yes,ok,$(shell touch ran))\nall:\n\t@true\n")
+    assert not marker.exists(), missed.stderr
+    missed = make("X := $(and ,$(shell touch ran))\nall:\n\t@true\n")
+    assert not marker.exists(), missed.stderr
+    missed = make("X := $(or yes,$(shell touch ran))\nall:\n\t@true\n")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "Makefile").write_text(
+        "X := $(if yes,ok,$(shell sudo reboot))\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "X := $(and ,$(shell rm -rf /))\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "X := $(or yes,$(shell chmod 777 /))\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "X := $(and yes,sudo reboot)\nall:\n\t$(X)\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "X := $(and $(shell sudo reboot),yes)\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+
+    proved = make(
+        ".SECONDEXPANSION:\nall: $$(shell touch ran)\n\t@true\n", "-n",
+    )
+    assert marker.exists(), proved.stderr
+    proved = make(
+        ".SECONDEXPANSION:\nall:\n\t@true\nother: $$(shell touch ran)\n", "all",
+    )
+    # GNU make 4.3 second-expands this unused rule. Make 4.4 does not.
+    expands_unused = _second_expands_every_rule()
+    if expands_unused:
+        assert marker.exists(), proved.stderr
+    else:
+        assert not marker.exists(), proved.stderr
+    proved = make(
+        ".SECONDEXPANSION:\nall: $$(CMD)\n\t@true\nCMD = $(shell touch ran)\n",
+    )
+    assert marker.exists(), proved.stderr
+    proved = make(".SECONDEXPANSION:\nall: $$(shell touch ran)\n\t@true\n", "-t")
+    assert marker.exists(), proved.stderr
+    missed = make("all: $$(shell touch ran)\n\t@true\n")
+    assert not marker.exists(), missed.stderr
+    missed = make("all: $$(shell touch ran)\n\t@true\n.SECONDEXPANSION:\n")
+    assert not marker.exists(), missed.stderr
+    missed = make("all: $(FOO)\n\t@true\nFOO = $(shell touch ran)\n")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "Makefile").write_text(
+        ".SECONDEXPANSION:\nall: $$(shell sudo reboot)\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "all: $$(shell sudo reboot)\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "all: $$(shell rm -rf /)\n\t@true\n.SECONDEXPANSION:\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "all: $(FOO)\n\t@true\nFOO = $(shell chmod 777 /)\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        ".SECONDEXPANSION:\nall:\n\t@true\nother: $$(shell sudo reboot)\n",
+        encoding="utf-8",
+    )
+    if expands_unused:
+        assert recipe_block_reason("make all", tmp_path) is not None
+    else:
+        assert recipe_block_reason("make all", tmp_path) is None
+    (tmp_path / "Makefile").write_text("all:\n\tsudo reboot\n", encoding="utf-8")
+    assert recipe_block_reason("make -n", tmp_path) is None
+
+    proved = make("%.o: $(shell touch ran)\n\t@true\n", "foo.o")
+    assert marker.exists(), proved.stderr
+    proved = make("%.o: $(shell touch ran)\n\t@true\n", "-n", "foo.o")
+    assert marker.exists(), proved.stderr
+    (tmp_path / "foo.o").write_text("obj\n", encoding="utf-8")
+    proved = make("%.o: $(shell touch ran)\n\t@true\n", "foo.o")
+    assert marker.exists(), proved.stderr
+    proved = make("%.o: $(shell touch ran)\n\t@true\nall:\n\t@true\n", "all")
+    assert marker.exists(), proved.stderr
+    proved = make("weird%: $(shell touch ran)\nall:\n\t@true\n", "all")
+    assert marker.exists(), proved.stderr
+    missed = make(
+        ".SECONDEXPANSION:\nweird%: $$(shell touch ran)\n\t@true\nall:\n\t@true\n",
+        "all",
+    )
+    assert not marker.exists(), missed.stderr
+    proved = make(
+        ".SECONDEXPANSION:\n%.o: $$(shell touch ran)\n\t@true\nall:\n\t@true\n", "all",
+    )
+    assert marker.exists(), proved.stderr
+    proved = make(
+        ".SECONDEXPANSION:\n%.o: $(shell touch ran)\n\t@true\nall:\n\t@true\n", "all",
+    )
+    assert marker.exists(), proved.stderr
+    (tmp_path / "Makefile").write_text(
+        "%.o: $(shell sudo reboot)\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make -n foo.o", tmp_path) is not None
+    assert recipe_block_reason("make foo.o", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        "%.o: $(shell rm -rf /)\n\t@true\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make all", tmp_path) is not None
+    (tmp_path / "Makefile").write_text(
+        ".SECONDEXPANSION:\nweird%: $$(shell sudo reboot)\n\t@true\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make all", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        ".SECONDEXPANSION:\n%.o: $$(shell chmod 777 /)\n\t@true\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    assert recipe_block_reason("make all", tmp_path) is not None
+    (tmp_path / "foo.o").unlink(missing_ok=True)
+    proved = make("%.o:\n\ttouch ran\n", "foo.o")
+    assert marker.exists(), proved.stderr
+    missed = make("%.o:\n\ttouch ran\n", "-n", "foo.o")
+    assert not marker.exists(), missed.stderr
+    missed = make("%.o:\n\ttouch ran\nall:\n\t@true\n", "all")
+    assert not marker.exists(), missed.stderr
+    (tmp_path / "Makefile").write_text("%.o:\n\tsudo reboot\n", encoding="utf-8")
+    assert recipe_block_reason("make foo.o", tmp_path) is not None
+    assert recipe_block_reason("make -n foo.o", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        "%.o:\n\tsudo reboot\nall:\n\t@true\n", encoding="utf-8",
+    )
+    assert recipe_block_reason("make all", tmp_path) is None
+    (tmp_path / "foo.o").unlink(missing_ok=True)
 
