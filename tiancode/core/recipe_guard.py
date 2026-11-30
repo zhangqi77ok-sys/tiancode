@@ -35,7 +35,9 @@ tested only when no earlier branch matched. `vpath`, `load`, `-load`, and
 recursive variable, a bare `export`, `.EXPORT_ALL_VARIABLES`, and a
 command-line `X=$(shell ...)` run when a recipe actually starts, including
 a `+` line under `make -n`, and not when the target is current or the run
-is only `-n`, `-q`, or `-t`. A prerequisite
+is only `-n`, `-q`, or `-t`. GNU make 4.3 also exports a `private` variable
+when `.EXPORT_ALL_VARIABLES` or a bare `export` is set. Make 4.4 does not.
+An explicit `export` still exports that variable on both. A prerequisite
 that is not on disk is not chased,
 except one archive member: `lib.a(foo.o)` builds `foo.o` with the built-in rule and then
 runs `AR` when that source is already present. A source that is already on
@@ -124,6 +126,8 @@ class _Rule:
     # Names this target exports or stops exporting for its own recipe.
     exported: set = field(default_factory=set)
     unexported: set = field(default_factory=set)
+    # `private` names. Make 4.4 leaves these out of `.EXPORT_ALL_VARIABLES`.
+    private: set = field(default_factory=set)
 
 
 @dataclass
@@ -147,6 +151,7 @@ class _MakeFile:
     # variables are exported too, unless `unexport` names them.
     exported: set = field(default_factory=set)
     unexported: set = field(default_factory=set)
+    private: set = field(default_factory=set)
     export_all: bool = False
 
 
@@ -529,17 +534,24 @@ def _only_expansions(line: str) -> bool:
 
 
 def _strip_var_prefixes(text: str) -> tuple:
-    """Drop `override`, `export`, and `private`. The bool is whether `export` was there."""
+    """Drop `override`, `export`, and `private`.
+
+    The bools are whether `export` and `private` were there. Make 4.4 does not
+    export a `private` variable just because `.EXPORT_ALL_VARIABLES` is set.
+    An explicit `export` still does.
+    """
     exported = False
+    private = False
     changed = True
     while changed:
         changed = False
         for prefix in ("override ", "export ", "private "):
             if text.startswith(prefix):
                 exported = exported or prefix == "export "
+                private = private or prefix == "private "
                 text = text[len(prefix) :].lstrip()
                 changed = True
-    return text, exported
+    return text, exported, private
 
 
 def _assignment(line: str) -> Optional[tuple]:
@@ -548,20 +560,20 @@ def _assignment(line: str) -> Optional[tuple]:
     `export` / `override` / `private` may stack. `export X =` is exported.
     `export X` with no operator is not an assignment.
     """
-    stripped, exported = _strip_var_prefixes(line.strip())
+    stripped, exported, private = _strip_var_prefixes(line.strip())
     for op in _ASSIGN_OP:
         slot = stripped.find(op)
         if slot <= 0:
             continue
         name = stripped[:slot].strip()
         if _MAKE_NAME.fullmatch(name):
-            return name, op, stripped[slot + len(op) :].strip(), exported
+            return name, op, stripped[slot + len(op) :].strip(), exported, private
     slot = stripped.find("=")
     if slot <= 0:
         return None
     name = stripped[:slot].strip()
     if _MAKE_NAME.fullmatch(name):
-        return name, "=", stripped[slot + 1 :].strip(), exported
+        return name, "=", stripped[slot + 1 :].strip(), exported, private
     return None
 
 
@@ -814,7 +826,7 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 _expand_make(line, parsed.variables, read=True, parsed=parsed, pending=pending)
                 rule_targets = []
                 continue
-            head, head_exported = _strip_var_prefixes(line)
+            head, head_exported, _head_private = _strip_var_prefixes(line)
             if head.startswith("define ") or head == "define":
                 header = head[len("define ") :].strip() if head.startswith("define ") else ""
                 define_op = "="
@@ -880,7 +892,7 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 specific = _assignment(rest)
                 targets = target_text.split()
                 if specific is not None:
-                    name, op, value, exported = specific
+                    name, op, value, exported, private = specific
                     value = _apply_immediate(parsed, op, value, pending)
                     for target in targets:
                         item = parsed.rules.setdefault(target, _Rule())
@@ -888,6 +900,8 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                         if exported:
                             item.exported.add(name)
                             item.unexported.discard(name)
+                        if private:
+                            item.private.add(name)
                     rule_targets = []
                     continue
                 inline = ""
@@ -929,7 +943,7 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 rule_targets = list(targets)
                 continue
             if assigned is not None:
-                name, op, value, exported = assigned
+                name, op, value, exported, private = assigned
                 if op == "+=":
                     value = (parsed.variables.get(name, "") + " " + value).strip()
                 elif op == "?=" and name in parsed.variables:
@@ -941,6 +955,8 @@ def _parse_make_lines(lines: Sequence[str], parsed: _MakeFile) -> None:
                 if exported:
                     parsed.exported.add(name)
                     parsed.unexported.discard(name)
+                if private:
+                    parsed.private.add(name)
                 rule_targets = []
                 continue
             rule_targets = []
@@ -1964,6 +1980,18 @@ def _second_expands_every_rule() -> bool:
     return version < (4, 4)
 
 
+def _export_all_includes_private() -> bool:
+    """GNU make 4.3 exports `private` names under `.EXPORT_ALL_VARIABLES`.
+
+    Make 4.4 leaves them out. An unknown make is treated as 4.3, so the shell
+    is refused where a make that still exports it would run the command.
+    """
+    version = _gnu_make_version()
+    if version is None:
+        return True
+    return version < (4, 4)
+
+
 def _second_pattern(parsed: _MakeFile, target: str) -> None:
     """One more expansion of a pattern that make matches.
 
@@ -2053,13 +2081,21 @@ def _scope_env(parsed: _MakeFile, rule: Optional[_Rule], extra: Optional[_Rule])
 def _exported_names(
     parsed: _MakeFile, rule: Optional[_Rule], extra: Optional[_Rule], env: Dict[str, str]
 ) -> set:
-    names: set = set(parsed.command_line)
+    names: set = set()
     if parsed.export_all:
         names.update(parsed.variables)
         if rule is not None:
             names.update(rule.local)
         if extra is not None:
             names.update(extra.local)
+        # Make 4.4 does not export `private` through export-all. An explicit
+        # `export` below still does, and a command-line assignment does too.
+        if not _export_all_includes_private():
+            names -= parsed.private
+            for item in (rule, extra):
+                if item is not None:
+                    names -= item.private
+    names.update(parsed.command_line)
     names.update(parsed.exported)
     for item in (rule, extra):
         if item is not None:

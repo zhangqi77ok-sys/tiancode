@@ -11,7 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from tiancode.core.recipe_guard import _second_expands_every_rule, recipe_block_reason
+from tiancode.core.recipe_guard import (
+    _export_all_includes_private,
+    _second_expands_every_rule,
+    recipe_block_reason,
+)
 from tiancode.tools.execution import execute_shell_command
 
 
@@ -1668,9 +1672,18 @@ def test_make_exports_shell_when_a_recipe_starts(tmp_path: Path) -> None:
     proved = make(".EXPORT_ALL_VARIABLES:\nX = $(shell touch ran)\nall:\n\t@true\n")
     assert marker.exists(), proved.stderr
     proved = make(
-        ".EXPORT_ALL_VARIABLES:\nprivate X = $(shell touch ran)\nall:\n\t@true\n"
+        ".EXPORT_ALL_VARIABLES:\nexport private X = $(shell touch ran)\nall:\n\t@true\n"
     )
     assert marker.exists(), proved.stderr
+    proved = make(
+        ".EXPORT_ALL_VARIABLES:\nprivate X = $(shell touch ran)\nall:\n\t@true\n"
+    )
+    # GNU make 4.3 exports this. Make 4.4 does not.
+    exports_private = _export_all_includes_private()
+    if exports_private:
+        assert marker.exists(), proved.stderr
+    else:
+        assert not marker.exists(), proved.stderr
     proved = make("export X = $(Y)\nY = $(shell touch ran)\nall:\n\t@true\n")
     assert marker.exists(), proved.stderr
     missed = make("export X = $(Y)\nY = $(shell touch ran)\nall:\n\t@true\n", "-n")
@@ -1728,6 +1741,14 @@ def test_make_exports_shell_when_a_recipe_starts(tmp_path: Path) -> None:
     assert recipe_block_reason("make", tmp_path) is not None
     (tmp_path / "Makefile").write_text(
         ".EXPORT_ALL_VARIABLES:\nprivate X = $(shell sudo reboot)\nall:\n\t@true\n",
+        encoding="utf-8",
+    )
+    if _export_all_includes_private():
+        assert recipe_block_reason("make", tmp_path) is not None
+    else:
+        assert recipe_block_reason("make", tmp_path) is None
+    (tmp_path / "Makefile").write_text(
+        ".EXPORT_ALL_VARIABLES:\nexport private X = $(shell sudo reboot)\nall:\n\t@true\n",
         encoding="utf-8",
     )
     assert recipe_block_reason("make", tmp_path) is not None

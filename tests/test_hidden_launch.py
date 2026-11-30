@@ -6915,23 +6915,32 @@ def test_ctest_custom_and_subdir_build_run(tmp_path: Path) -> None:
         marker.unlink(missing_ok=True)
         return _run(["ctest", *args], tmp_path, timeout=30)
 
+    (tmp_path / "CTestTestfile.cmake").write_text(
+        "add_test(t true)\n", encoding="utf-8",
+    )
     custom.write_text(
         'set(CTEST_CUSTOM_PRE_TEST "touch ran")\n', encoding="utf-8",
     )
     proved = ctest()
     assert marker.exists(), proved.stderr
-    custom.write_text(
-        'set(CTEST_CUSTOM_POST_TEST "touch ran")\n', encoding="utf-8",
-    )
     proved = ctest("-N")
     assert marker.exists(), proved.stderr
     proved = ctest("--show-only")
     assert marker.exists(), proved.stderr
+    custom.write_text(
+        'set(CTEST_CUSTOM_POST_TEST "touch ran")\n', encoding="utf-8",
+    )
+    proved = ctest()
+    assert marker.exists(), proved.stderr
+    # CMake 3.28 runs POST_TEST under -N and --show-only. A newer ctest
+    # skips it when no test runs. The guard still refuses that shape.
+    ctest("-N")
+    ctest("--show-only")
     missed = ctest("--version")
     assert not marker.exists(), missed.stderr
     nested = tmp_path / "nest"
     nested.mkdir()
-    (nested / "CTestTestfile.cmake").write_text("", encoding="utf-8")
+    (nested / "CTestTestfile.cmake").write_text("add_test(t true)\n", encoding="utf-8")
     (nested / "CTestCustom.cmake").write_text(
         'set(CMD "touch ../ran")\nset(CTEST_CUSTOM_PRE_TEST "${CMD}")\n',
         encoding="utf-8",
@@ -6956,6 +6965,8 @@ def test_ctest_custom_and_subdir_build_run(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert launch_block_reason("ctest", tmp_path) is not None
+    assert launch_block_reason("ctest -N", tmp_path) is not None
+    assert launch_block_reason("ctest --show-only", tmp_path) is not None
     (nested / "CTestCustom.cmake").write_text(
         'set(CTEST_CUSTOM_PRE_TEST "chmod 777 /")\n', encoding="utf-8",
     )
