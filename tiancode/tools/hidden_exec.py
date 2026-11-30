@@ -1685,7 +1685,8 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
     `switch` update HEAD. Git 2.43 skipped the hook for an existing
     branch; a newer git runs it, so both commands are checked.
     `stash apply` and `merge --quit` write or delete `AUTO_MERGE` on
-    Git 2.56 and therefore run the hook; Git 2.43 did not. The hook is
+    Git 2.56 and therefore run the hook; Git 2.43 did not. `cherry-pick
+    -n` likewise runs the hook on Git 2.56 and not on 2.43. The hook is
     checked either way. `gc --auto` does not. `merge --abort` with no
     merge in progress exits before any ref update.
     """
@@ -1723,10 +1724,10 @@ def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
     if sub == "stash":
         return _stash_verb(args) in {"push", "pop", "drop", "apply"}
     if sub == "cherry-pick":
-        # `-n` does not update a ref. `--abort` was proved not to.
-        if _flag_present(args, frozenset({"--abort", "--quit"})):
-            return False
-        return not _commit_is_suppressed(args)
+        # `-n` / `--no-commit` does not move a branch, but Git 2.56 still
+        # runs this hook. Git 2.43 did not. The hook is checked either way.
+        # `--abort` and `--quit` were proved not to.
+        return not _flag_present(args, frozenset({"--abort", "--quit"}))
     if sub == "revert":
         # `-n` still runs the hook. `--abort` does not.
         return not _flag_present(args, frozenset({"--abort", "--quit"}))

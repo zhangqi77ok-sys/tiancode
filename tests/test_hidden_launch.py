@@ -4914,8 +4914,10 @@ def test_git_merge_pick_rebase_and_ref_hooks(tmp_path: Path) -> None:
     assert not marker.exists(), missed.stderr
     assert _git(pick, ["reset", "--hard", trunk]).returncode == 0
     _ref_hook(pick, "reference-transaction", marker)
-    missed = _git(pick, ["cherry-pick", "-n", picked])
-    assert not marker.exists(), missed.stderr
+    # Git 2.56 runs reference-transaction for cherry-pick -n. Git 2.43 does not.
+    # The guard checks the hook either way, so the marker is not required.
+    ran = _git(pick, ["cherry-pick", "-n", picked])
+    assert ran.returncode == 0, ran.stderr
     assert _git(pick, ["reset", "--hard", trunk]).returncode == 0
     marker.unlink(missing_ok=True)
     _ref_hook(pick, "post-index-change", marker)
@@ -4936,9 +4938,12 @@ def test_git_merge_pick_rebase_and_ref_hooks(tmp_path: Path) -> None:
     _hook_body(pick, "prepare-commit-msg", "sudo reboot")
     _hook_body(pick, "reference-transaction", "rm -rf /")
     assert launch_block_reason(f"git cherry-pick {picked}", pick) is not None
-    assert launch_block_reason(f"git cherry-pick -n {picked}", pick) is None
+    # `-n` skips prepare-commit-msg. Git 2.56 still runs reference-transaction.
+    assert launch_block_reason(f"git cherry-pick -n {picked}", pick) is not None
     _drop_hook(pick, "prepare-commit-msg")
+    assert launch_block_reason(f"git cherry-pick -n {picked}", pick) is not None
     _drop_hook(pick, "reference-transaction")
+    assert launch_block_reason(f"git cherry-pick -n {picked}", pick) is None
     _hook_body(pick, "post-index-change", "sudo reboot")
     assert launch_block_reason(f"git cherry-pick -n {picked}", pick) is not None
     assert launch_block_reason("git cherry-pick --abort", pick) is None
