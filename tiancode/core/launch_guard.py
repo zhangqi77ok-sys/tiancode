@@ -14,7 +14,9 @@ to one of those drivers), an npm/pnpm/yarn `script-shell`, an Ansible
 playbook task (`command` / `shell` / `raw` / `script`, including
 `local_action` and `action`) or executable inventory script, a CMake
 `CMAKE_PROJECT_<NAME>_INCLUDE` file, and a Cargo linker from `RUSTFLAGS`,
-`build.rustflags`, or `target.'cfg(all())'`. A symlink is not followed.
+`build.rustflags`, or `target.'cfg(all())'`. Global git config, a non-shell
+alias, and Cargo's `rustc` / `rustdoc` programs are read the same way. A
+symlink is not followed.
 This is not a language parser, and it does not start the tool to ask it.
 """
 
@@ -55,6 +57,10 @@ _CARGO_RUNNER = frozenset({"run", "test", "bench"})
 # These subcommands link. `check`, `clippy`, `doc`, and `fix` do not, so a
 # configured linker must not be refused for them.
 _CARGO_LINK = frozenset({"build", "test", "run", "bench", "install", "rustc"})
+# `build.rustc` runs for these. `cargo rustc` and `clippy` compiled without it.
+_CARGO_RUSTC = frozenset({"build", "check", "test", "run", "rustc"})
+# The workspace wrapper also wraps the rustc `cargo doc` invokes.
+_CARGO_WORKSPACE = frozenset({"build", "check", "test", "run", "doc", "rustc"})
 _CARGO_VALUES = frozenset({
     "--config", "--manifest-path", "--target-dir", "--color", "-Z", "--message-format",
     "--target", "--features", "--profile", "-j", "--jobs", "--out-dir", "--artifact-dir",
@@ -69,6 +75,10 @@ _EXPORTED_ENV = frozenset({
     "COMPILER_PATH", "CCC_OVERRIDE_OPTIONS", "npm_config_script_shell",
     "ANSIBLE_INVENTORY", "ANSIBLE_CONFIG", "GIT_ALLOW_PROTOCOL",
     "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+    "RUSTC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "RUSTDOC", "CARGO_BUILD_RUSTDOC",
+    "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_WORK_TREE",
 })
 _WRAPPER_VALUE = re.compile(
     r"build\.rustc-wrapper\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|(\S+))",
@@ -186,42 +196,84 @@ def _git_reason(
     parent: Dict[str, str],
 ) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
-    from tiancode.tools.hidden_exec import _git_subcommand, commands_git_will_run
+    from tiancode.tools.hidden_exec import (
+        _expand_git_alias,
+        _git_subcommand,
+        commands_git_will_run,
+        effective_git_config,
+    )
 
-    loaded, helpers, include_error = _git_file_config(cwd)
     sub = _git_subcommand(words)
+    work, git_dir, locate_error = _locate_git(words, assignments, parent, cwd, root)
+    if locate_error and sub and sub not in {"version", "help"}:
+        return locate_error
+    if locate_error:
+        work, git_dir = cwd, None
+    loaded, helpers, include_error = _git_layered_config(git_dir, assignments, parent)
     if include_error and sub and sub not in {"version", "help"}:
         return include_error
-    default_remote = _upstream_remote(loaded, cwd) or "origin"
-    for extra in commands_git_will_run(
+    include_errors: List[str] = []
+
+    def loader(raw: str) -> Tuple[Dict[str, str], Optional[str]]:
+        return _include_config(Path(raw), git_dir)
+
+    def matches(condition: str) -> bool:
+        if git_dir is None:
+            return False
+        return _includeif_matches(
+            condition, git_dir, _checked_out_branch(git_dir), work
+        )
+
+    config = effective_git_config(
         words,
+        assignments,
+        loaded,
+        parent,
+        include_loader=loader,
+        includeif_matches=matches,
+        include_errors=include_errors,
+    )
+    if include_errors and sub and sub not in {"version", "help"}:
+        return include_errors[0]
+    expanded, expand_error = _expand_git_alias(list(words), config)
+    if expand_error and sub and sub not in {"version", "help"}:
+        return expand_error
+    use = expanded
+    default_remote = _upstream_remote(loaded, work) or "origin"
+    for extra in commands_git_will_run(
+        use,
         assignments,
         file_config=loaded,
         parent_env=parent,
         credential_helpers=helpers,
         default_remote=default_remote,
+        include_loader=loader,
+        includeif_matches=matches,
+        include_errors=include_errors,
     ):
         if is_dangerous_command(extra):
             return "git 的配置会执行高危命令，已拒绝执行"
-    foreach = _submodule_foreach_reason(words, cwd, root)
+    if include_errors and sub and sub not in {"version", "help"}:
+        return include_errors[0]
+    foreach = _submodule_foreach_reason(use, work, root)
     if foreach:
         return foreach
-    attribute = _git_attribute_reason(words, assignments, loaded, parent, cwd, root)
+    attribute = _git_attribute_reason(use, assignments, loaded, parent, work, root)
     if attribute:
         return attribute
-    cloned = _clone_filter_reason(words, assignments, parent, cwd, root)
+    cloned = _clone_filter_reason(use, assignments, parent, work, root)
     if cloned:
         return cloned
-    template = _clone_template_reason(words, assignments, loaded, parent, cwd, root)
+    template = _clone_template_reason(use, assignments, loaded, parent, work, root)
     if template:
         return template
-    received = _push_receive_reason(words, assignments, loaded, parent, cwd, root)
+    received = _push_receive_reason(use, assignments, loaded, parent, work, root)
     if received:
         return received
-    alternate = _alternate_refs_reason(words, assignments, loaded, parent, cwd, root)
+    alternate = _alternate_refs_reason(use, assignments, loaded, parent, work, root)
     if alternate:
         return alternate
-    return _hook_reason(words, cwd, root, loaded, assignments, parent)
+    return _hook_reason(use, work, root, loaded, assignments, parent, git_dir=git_dir)
 
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
@@ -815,16 +867,209 @@ def _attribute_drivers(paths: Sequence[Path]) -> set | str:
     return selected
 
 
-def _git_file_config(cwd: Path) -> Tuple[Dict[str, str], List[str], Optional[str]]:
-    git_dir, dir_error = _git_dir(cwd)
-    if dir_error:
-        return {}, [], dir_error
-    if git_dir is None:
-        return {}, [], None
-    path = git_dir / "config"
-    if not path.exists() and not path.is_symlink():
-        return {}, [], None
-    return _load_git_config(path, depth=0, seen=set(), git_dir=git_dir)
+_OUTSIDE_GIT = "git 目录越出工作区，已拒绝执行"
+_PROC_KEY = "receive.procreceiverefs"
+
+
+def _locate_git(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    parent: Dict[str, str],
+    cwd: Path,
+    root: Path,
+) -> Tuple[Path, Optional[Path], Optional[str]]:
+    """Work tree and git dir after `-C`, `--git-dir`, and `GIT_DIR`.
+
+    An explicit directory outside the workspace is refused: the hooks there
+    cannot be checked. A normal `git status` with no redirect is discovered
+    by walking up from the work tree, and stops at the workspace root.
+    """
+    from tiancode.tools.hidden_exec import _GIT_GLOBAL_VALUES, _env_override
+
+    directory = cwd
+    index = 1
+    git_dir_arg: Optional[str] = None
+    work_tree_arg: Optional[str] = None
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            break
+        name, eq, value = word.partition("=")
+        if name in {"--version", "--help", "-h"}:
+            break
+        if not (word.startswith("-") and word != "-"):
+            break
+        index += 1
+
+        def taken(explicit: str) -> str:
+            nonlocal index
+            if eq:
+                return explicit
+            if index >= len(words):
+                return ""
+            token = words[index]
+            index += 1
+            return token
+
+        if name == "-C":
+            path = _resolve(directory, taken(value))
+            if not _within(root, path):
+                return cwd, None, _OUTSIDE_GIT
+            directory = path
+            continue
+        if name == "--git-dir":
+            git_dir_arg = taken(value)
+            continue
+        if name == "--work-tree":
+            work_tree_arg = taken(value)
+            continue
+        if name in _GIT_GLOBAL_VALUES and not eq and index < len(words):
+            index += 1
+    if git_dir_arg is None:
+        git_dir_arg = _env_override("GIT_DIR", assignments, parent)
+    if work_tree_arg is None:
+        work_tree_arg = _env_override("GIT_WORK_TREE", assignments, parent)
+    base = directory
+    work = directory
+    if work_tree_arg is not None and work_tree_arg.strip():
+        path = _resolve(base, work_tree_arg.strip())
+        if not _within(root, path):
+            return cwd, None, _OUTSIDE_GIT
+        work = path
+    if git_dir_arg is not None and git_dir_arg.strip():
+        path = _resolve(base, git_dir_arg.strip())
+        if not _within(root, path):
+            return cwd, None, _OUTSIDE_GIT
+        if path.is_symlink():
+            return cwd, None, "git 目录是符号链接，已拒绝执行"
+        return work, path, None
+    found, error = _discover_git_dir(work, root)
+    return work, found, error
+
+
+def _discover_git_dir(start: Path, root: Path) -> Tuple[Optional[Path], Optional[str]]:
+    current = start
+    for _ in range(32):
+        try:
+            if not _within(root, current):
+                return None, None
+        except OSError:
+            return None, None
+        found, error = _git_dir(current)
+        if error:
+            return None, error
+        if found is not None:
+            if not _within(root, found):
+                return None, _OUTSIDE_GIT
+            return found, None
+        try:
+            if current.resolve() == root.resolve():
+                return None, None
+        except OSError:
+            return None, None
+        parent = current.parent
+        if parent == current:
+            return None, None
+        current = parent
+    return None, None
+
+
+def _git_bool_env(value: Optional[str]) -> bool:
+    if value is None:
+        return False
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _ambient_git_files(assignments: Sequence[str], parent: Dict[str, str]) -> List[Path]:
+    """System, then XDG, then `~/.gitconfig`, in the order git reads them.
+
+    `GIT_CONFIG_NOSYSTEM` skips the system file only when it is a git boolean.
+    An empty `GIT_CONFIG_GLOBAL` or `/dev/null` replaces both global files
+    with nothing. An empty `HOME` does not fall back to another home.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    files: List[Path] = []
+    if not _git_bool_env(_env_override("GIT_CONFIG_NOSYSTEM", assignments, parent)):
+        system = _env_override("GIT_CONFIG_SYSTEM", assignments, parent)
+        if system is not None and system.strip():
+            files.append(Path(system.strip()))
+        else:
+            files.append(Path("/etc/gitconfig"))
+    global_set = _env_override("GIT_CONFIG_GLOBAL", assignments, parent)
+    if global_set is not None:
+        text = global_set.strip()
+        if text and text != "/dev/null":
+            files.append(Path(text))
+        return files
+    xdg = _env_override("XDG_CONFIG_HOME", assignments, parent)
+    home = _env_override("HOME", assignments, parent)
+    if xdg is not None and xdg.strip():
+        files.append(Path(xdg.strip()) / "git" / "config")
+    elif home is not None and home.strip():
+        files.append(Path(home.strip()) / ".config" / "git" / "config")
+    if home is not None and home.strip():
+        files.append(Path(home.strip()) / ".gitconfig")
+    return files
+
+
+def _git_layered_config(
+    git_dir: Optional[Path],
+    assignments: Sequence[str],
+    parent: Dict[str, str],
+) -> Tuple[Dict[str, str], List[str], Optional[str]]:
+    """System, global, then this repository. A later layer replaces a key.
+
+    An empty `credential.helper` in a later file clears helpers read so far.
+    `receive.procReceiveRefs` is kept as a newline-joined list.
+    """
+    files = _ambient_git_files(assignments, parent)
+    if git_dir is not None:
+        files.append(git_dir / "config")
+    config: Dict[str, str] = {}
+    helpers: List[str] = []
+    for path in files:
+        if not path.exists() and not path.is_symlink():
+            continue
+        loaded, got, error, cleared = _load_git_config(
+            path, depth=0, seen=set(), git_dir=git_dir
+        )
+        if error:
+            return config, helpers, error
+        config, helpers = _merge_git_layer(config, helpers, loaded, got, cleared)
+    return config, helpers, None
+
+
+def _merge_git_layer(
+    base: Dict[str, str],
+    helpers: List[str],
+    loaded: Dict[str, str],
+    got: List[str],
+    cleared: bool,
+) -> Tuple[Dict[str, str], List[str]]:
+    merged = dict(base)
+    proc = loaded.get(_PROC_KEY)
+    for key, value in loaded.items():
+        if key != _PROC_KEY:
+            merged[key] = value
+    if proc is not None:
+        if proc == "":
+            merged.pop(_PROC_KEY, None)
+        else:
+            previous = merged.get(_PROC_KEY, "")
+            merged[_PROC_KEY] = f"{previous}\n{proc}" if previous else proc
+    if cleared:
+        helpers = list(got)
+    else:
+        helpers = list(helpers) + list(got)
+    return merged, helpers
+
+
+def _include_config(path: Path, git_dir: Optional[Path]) -> Tuple[Dict[str, str], Optional[str]]:
+    loaded, _helpers, error, _cleared = _load_git_config(
+        path, depth=0, seen=set(), git_dir=git_dir
+    )
+    return loaded, error
 
 
 def _git_dir(cwd: Path) -> Tuple[Optional[Path], Optional[str]]:
@@ -856,19 +1101,19 @@ def _load_git_config(
     depth: int,
     seen: set,
     git_dir: Optional[Path] = None,
-) -> Tuple[Dict[str, str], List[str], Optional[str]]:
+) -> Tuple[Dict[str, str], List[str], Optional[str], bool]:
     key = str(path)
     if key in seen or depth > 4 or len(seen) >= _MAX_INCLUDES:
-        return {}, [], "git include 层数过多，无法确认配置，已拒绝执行"
+        return {}, [], "git include 层数过多，无法确认配置，已拒绝执行", False
     if path.is_symlink():
-        return {}, [], "git 配置是符号链接，已拒绝执行"
+        return {}, [], "git 配置是符号链接，已拒绝执行", False
     text, error = _read_trusted(path)
     if error:
-        return {}, [], "git 配置无法作为普通文件读取，已拒绝执行"
+        return {}, [], "git 配置无法作为普通文件读取，已拒绝执行", False
     if text is None:
-        return {}, [], None
+        return {}, [], None, False
     seen.add(key)
-    config, includes, helpers, conditional = _parse_git_config(text)
+    config, includes, helpers, conditional, cleared = _parse_git_config(text)
     base = path.parent
     branch = _checked_out_branch(git_dir) if git_dir is not None else None
     for condition, raw in conditional:
@@ -880,25 +1125,33 @@ def _load_git_config(
             target = base / target
         if not target.exists() and not target.is_symlink():
             continue
-        nested, nested_helpers, nested_error = _load_git_config(
+        nested, nested_helpers, nested_error, nested_cleared = _load_git_config(
             target, depth=depth + 1, seen=seen, git_dir=git_dir
         )
         if nested_error:
-            return config, helpers, nested_error
+            return config, helpers, nested_error, cleared
+        nested_proc = nested.get(_PROC_KEY, "")
+        parent_proc = config.get(_PROC_KEY) if _PROC_KEY in config else None
         merged = dict(nested)
         merged.update(config)
+        if parent_proc == "":
+            merged.pop(_PROC_KEY, None)
+        elif parent_proc and nested_proc:
+            merged[_PROC_KEY] = nested_proc + "\n" + parent_proc
         config = merged
         helpers = nested_helpers + helpers
-    return config, helpers, None
+        cleared = cleared or nested_cleared
+    return config, helpers, None, cleared
 
 
 def _parse_git_config(
     text: str,
-) -> Tuple[Dict[str, str], List[str], List[str], List[Tuple[str, str]]]:
+) -> Tuple[Dict[str, str], List[str], List[str], List[Tuple[str, str]], bool]:
     config: Dict[str, str] = {}
     includes: List[str] = []
     helpers: List[str] = []
     conditional: List[Tuple[str, str]] = []
+    cleared = False
     section = ""
     include_condition = ""
     for line in _logical_lines(text):
@@ -933,10 +1186,18 @@ def _parse_git_config(
             # Git runs every remaining `!` helper, not only the last one.
             if value == "":
                 helpers = []
+                cleared = True
             else:
                 helpers.append(value)
+        if full == _PROC_KEY:
+            if value == "":
+                config[full] = ""
+            else:
+                previous = config.get(full, "")
+                config[full] = f"{previous}\n{value}" if previous else value
+            continue
         config[full] = value
-    return config, includes, helpers, conditional
+    return config, includes, helpers, conditional, cleared
 
 
 def _logical_lines(text: str) -> List[str]:
@@ -957,7 +1218,8 @@ def _logical_lines(text: str) -> List[str]:
 
 def _git_value(raw: str) -> str:
     text = raw.strip()
-    if text[:1] in "'\"":
+    # `"" in "'\""` is true: an empty value is not a quoted string.
+    if text and text[0] in "'\"":
         quote = text[0]
         end = text.find(quote, 1)
         if end > 0:
@@ -1165,7 +1427,7 @@ def _push_receive_reason(
     args = _git_args(words)
     if any(word.split("=", 1)[0] in {"-n", "--dry-run"} for word in args):
         return None
-    remote, _refspecs = _push_remote_and_refspecs(args)
+    remote, refspecs = _push_remote_and_refspecs(args)
     config = _merged_git_config(words, file_config, assignments, parent)
     target = _push_local_repo(remote, config, cwd)
     if target is None:
@@ -1183,7 +1445,7 @@ def _push_receive_reason(
         reason = _one_hook_reason(hooks / name, name)
         if reason:
             return reason
-    return None
+    return _proc_receive_reason(target, refspecs, root, assignments, parent)
 
 
 def _push_local_repo(remote: str, config: Dict[str, str], cwd: Path) -> Optional[Path]:
@@ -1399,7 +1661,9 @@ def _push_alternate_reason(
     if git_dir is None:
         return None
     common = _common_git_dir(git_dir)
-    loaded, _helpers, include_error = _load_git_config(common / "config", depth=0, seen=set())
+    loaded, _helpers, include_error, _cleared = _load_git_config(
+        common / "config", depth=0, seen=set()
+    )
     if include_error:
         return include_error
     command = loaded.get("core.alternaterefscommand", "").strip()
@@ -1729,6 +1993,56 @@ def _one_hook_reason(path: Path, name: str) -> Optional[str]:
     return None
 
 
+def _push_destinations(refspecs: Sequence[str]) -> List[str]:
+    """Destination refs a push would update. A bare branch is `refs/heads/`."""
+    found: List[str] = []
+    for spec in refspecs:
+        token = spec[1:] if spec.startswith("+") else spec
+        if ":" in token:
+            dest = token.split(":", 1)[1]
+        elif token.startswith("refs/"):
+            dest = token
+        elif token and token != "HEAD" and "://" not in token:
+            dest = f"refs/heads/{token}"
+        else:
+            continue
+        if dest:
+            found.append(dest)
+    return found
+
+
+def _proc_receive_reason(
+    target: Path,
+    refspecs: Sequence[str],
+    root: Path,
+    assignments: Sequence[str],
+    parent: Dict[str, str],
+) -> Optional[str]:
+    """`proc-receive` runs only when a pushed dest ref matches the prefix.
+
+    The prefix is configured on the receiving repository. A push of
+    `HEAD:main` does not match `refs/for/`. No refspec does not run it.
+    """
+    if not refspecs:
+        return None
+    git_dir, dir_error = _repository_git_dir(target)
+    if dir_error:
+        return dir_error
+    loaded, _helpers, error = _git_layered_config(git_dir, assignments, parent)
+    if error:
+        return error
+    prefixes = [item.strip() for item in loaded.get(_PROC_KEY, "").splitlines() if item.strip()]
+    if not prefixes:
+        return None
+    destinations = _push_destinations(refspecs)
+    if not any(dest.startswith(prefix) for dest in destinations for prefix in prefixes):
+        return None
+    hooks = _receive_hooks_directory(target)
+    if hooks is None or hooks.is_symlink() or not _within(root, hooks):
+        return None
+    return _one_hook_reason(hooks / "proc-receive", "proc-receive")
+
+
 def _hook_reason(
     words: Sequence[str],
     cwd: Path,
@@ -1736,6 +2050,7 @@ def _hook_reason(
     file_config: Dict[str, str],
     assignments: Sequence[str],
     parent: Dict[str, str],
+    git_dir: Optional[Path] = None,
 ) -> Optional[str]:
     from tiancode.tools.hidden_exec import source_hook_names
 
@@ -1743,7 +2058,9 @@ def _hook_reason(
     config = _merged_git_config(words, file_config, assignments, parent)
     if not names:
         return None
-    directory, error = _hooks_directory(config.get("core.hookspath", ""), cwd, root)
+    directory, error = _hooks_directory(
+        config.get("core.hookspath", ""), cwd, root, git_dir=git_dir
+    )
     if error:
         return error
     if directory is None:
@@ -1756,12 +2073,16 @@ def _hook_reason(
 
 
 def _hooks_directory(
-    hooks_path: str, cwd: Path, root: Path
+    hooks_path: str,
+    cwd: Path,
+    root: Path,
+    git_dir: Optional[Path] = None,
 ) -> Tuple[Optional[Path], Optional[str]]:
-    git_dir, dir_error = _git_dir(cwd)
-    if not hooks_path:
-        if dir_error:
+    if git_dir is None:
+        git_dir, dir_error = _git_dir(cwd)
+        if not hooks_path and dir_error:
             return None, dir_error
+    if not hooks_path:
         if git_dir is None:
             return None, None
         return git_dir / "hooks", None
@@ -2257,6 +2578,9 @@ def _cargo_reason(
     build_flags: object = None
     cfg_flags: object = None
     cfg_linker: object = None
+    rustc_program: object = None
+    workspace_wrapper: object = None
+    rustdoc_program: object = None
     for base in bases:
         for path in _cargo_config_files(base, root):
             if not path.exists() and not path.is_symlink():
@@ -2284,13 +2608,15 @@ def _cargo_reason(
                             cfg_flags = table.get("rustflags")
                         if cfg_linker is None and "linker" in table:
                             cfg_linker = table.get("linker")
-            if (
-                base == bases[0]
-                and build_flags is None
-                and isinstance(build, dict)
-                and "rustflags" in build
-            ):
-                build_flags = build.get("rustflags")
+            if base == bases[0] and isinstance(build, dict):
+                if build_flags is None and "rustflags" in build:
+                    build_flags = build.get("rustflags")
+                if rustc_program is None and "rustc" in build:
+                    rustc_program = build.get("rustc")
+                if workspace_wrapper is None and "rustc-workspace-wrapper" in build:
+                    workspace_wrapper = build.get("rustc-workspace-wrapper")
+                if rustdoc_program is None and "rustdoc" in build:
+                    rustdoc_program = build.get("rustdoc")
     for raw in _flag_values(words, "--config"):
         wrapper = _first_group(_WRAPPER_VALUE.search(raw))
         runner = _first_group(_RUNNER_VALUE.search(raw))
@@ -2328,7 +2654,63 @@ def _cargo_reason(
             reason = _cargo_value_reason(value, cwd, root, "linker")
             if reason:
                 return reason
+    if sub in _CARGO_RUSTC:
+        program = _cargo_chosen_program(
+            assignments, parent, rustc_program, "RUSTC", "CARGO_BUILD_RUSTC"
+        )
+        if program:
+            reason = _cargo_value_reason(program, cwd, root, "rustc", allow_outside=True)
+            if reason:
+                return reason
+    if sub in _CARGO_WORKSPACE:
+        program = _cargo_chosen_program(
+            assignments,
+            parent,
+            workspace_wrapper,
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        )
+        if program:
+            reason = _cargo_value_reason(
+                program, cwd, root, "rustc-workspace-wrapper", allow_outside=True
+            )
+            if reason:
+                return reason
+    if sub == "doc":
+        program = _cargo_chosen_program(
+            assignments, parent, rustdoc_program, "RUSTDOC", "CARGO_BUILD_RUSTDOC"
+        )
+        if program:
+            reason = _cargo_value_reason(program, cwd, root, "rustdoc", allow_outside=True)
+            if reason:
+                return reason
     return None
+
+
+def _cargo_chosen_program(
+    assignments: Sequence[str],
+    parent: Dict[str, str],
+    file_value: object,
+    primary: str,
+    secondary: str = "",
+) -> str:
+    """The program Cargo runs. An empty environment value disables the file.
+
+    `primary` wins over `secondary`, and either one, even empty, replaces
+    the config key. This is how `RUSTC` beats `CARGO_BUILD_RUSTC`, and how
+    `RUSTDOC` beats `CARGO_BUILD_RUSTDOC`.
+    """
+    from tiancode.tools.hidden_exec import _env_override
+
+    chosen = _env_override(primary, assignments, parent)
+    if chosen is None and secondary:
+        chosen = _env_override(secondary, assignments, parent)
+    if chosen is not None:
+        return chosen.strip()
+    if isinstance(file_value, list):
+        return " ".join(str(part) for part in file_value).strip()
+    if file_value is None:
+        return ""
+    return str(file_value).strip()
 
 
 def _cfg_all_name(name: str) -> bool:
@@ -2414,7 +2796,9 @@ def _linkers_in_flags(flags: Sequence[str]) -> List[str]:
     return found
 
 
-def _cargo_value_reason(value: object, cwd: Path, root: Path, kind: str) -> Optional[str]:
+def _cargo_value_reason(
+    value: object, cwd: Path, root: Path, kind: str, *, allow_outside: bool = False
+) -> Optional[str]:
     from tiancode.tools.execution import is_dangerous_command
 
     if isinstance(value, list):
@@ -2434,7 +2818,7 @@ def _cargo_value_reason(value: object, cwd: Path, root: Path, kind: str) -> Opti
 
     if is_shared_hardlink(path):
         return f"Cargo {kind} 是硬链接，已拒绝执行"
-    if not _within(root, path):
+    if not _within(root, path) and not allow_outside:
         return f"Cargo {kind} 越出工作区，已拒绝执行"
     if not path.is_file():
         return None

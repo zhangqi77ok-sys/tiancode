@@ -35,7 +35,9 @@ A pipe whose program is not in the text (`sed e`, `.shell` with no command,
 `pic -U`) is unseen. `ext::` runs its command when the ext transport is
 allowed (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`).
 `url.*.insteadOf` can rewrite an ordinary URL into that command. On `push`,
-a matching `pushInsteadOf` wins.
+a matching `pushInsteadOf` wins. A non-shell alias is expanded before those
+checks. An absolute `include.path` from `-c` or `GIT_CONFIG_*` is applied in
+order when a loader is given.
 The caller checks each returned string with the same danger rules. This is
 not a language parser.
 """
@@ -43,7 +45,7 @@ not a language parser.
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 
 _GIT_BUILTINS = frozenset({
@@ -117,8 +119,15 @@ _SOURCE_HOOKS = {
 }
 # Hooks in the repository that receives a push. The source repo's pre-push
 # hook is separate and lives in `_SOURCE_HOOKS`.
-RECEIVE_HOOKS = ("pre-receive", "update", "post-receive", "post-update", "push-to-checkout")
-_INDEX_HOOK_COMMANDS = frozenset({"add", "status", "commit", "checkout", "reset", "switch"})
+RECEIVE_HOOKS = (
+    "pre-receive", "update", "post-receive", "post-update", "push-to-checkout",
+    "reference-transaction",
+)
+_INDEX_HOOK_COMMANDS = frozenset({
+    "add", "status", "commit", "checkout", "reset", "switch",
+    "update-index", "mv", "rm", "restore",
+})
+_ALIAS_DEPTH = 8
 _KNOWN_BROWSERS = frozenset({
     "firefox", "iceweasel", "seamonkey", "iceape", "chrome", "google-chrome",
     "chromium", "chromium-browser", "konqueror", "opera", "w3m", "elinks",
@@ -185,23 +194,41 @@ def commands_git_will_run(
     parent_env: Optional[Dict[str, str]] = None,
     credential_helpers: Optional[Sequence[str]] = None,
     default_remote: str = "",
+    include_loader: Optional[Callable[[str], Tuple[Dict[str, str], Optional[str]]]] = None,
+    includeif_matches: Optional[Callable[[str], bool]] = None,
+    include_errors: Optional[List[str]] = None,
 ) -> List[str]:
     """Shell strings this git argv would execute.
 
     On-disk config is the base. `GIT_CONFIG_*` from the parent and from this
-    command override it, and `-c` wins. A `git config` write of a shell-valued
-    key is included even when this invocation would not run it yet.
-    `credential_helpers` are the on-disk helpers in the order git will try
-    them, before `-c`. An empty `-c credential.helper=` clears that list.
+    command override it, and `-c` wins. A non-shell alias is expanded first,
+    so `alias.st=status` still runs the programs `status` would run. A `git
+    config` write of a shell-valued key is included even when this invocation
+    would not run it yet. `credential_helpers` are the on-disk helpers in the
+    order git will try them, before `-c`. An empty `-c credential.helper=`
+    clears that list.
     """
     if not words or _basename(words[0]) != "git":
         return []
-    config = effective_git_config(words, assignments, file_config, parent_env)
-    found = _triggered_git_commands(
-        config, words, assignments, parent_env or {}, default_remote
+    config = effective_git_config(
+        words,
+        assignments,
+        file_config,
+        parent_env,
+        include_loader=include_loader,
+        includeif_matches=includeif_matches,
+        include_errors=include_errors,
     )
-    found.extend(_credential_shells(words, list(credential_helpers or [])))
-    found.extend(_planted_git_commands(words))
+    if include_errors:
+        return []
+    expanded, error = _expand_git_alias(list(words), config)
+    if error:
+        return []
+    found = _triggered_git_commands(
+        config, expanded, assignments, parent_env or {}, default_remote
+    )
+    found.extend(_credential_shells(expanded, list(credential_helpers or [])))
+    found.extend(_planted_git_commands(expanded))
     return [item for item in found if item.strip()]
 
 
@@ -631,61 +658,178 @@ def effective_git_config(
     assignments: Sequence[str],
     file_config: Optional[Dict[str, str]] = None,
     parent_env: Optional[Dict[str, str]] = None,
+    *,
+    include_loader: Optional[Callable[[str], Tuple[Dict[str, str], Optional[str]]]] = None,
+    includeif_matches: Optional[Callable[[str], bool]] = None,
+    include_errors: Optional[List[str]] = None,
 ) -> Dict[str, str]:
     """Config git will see: on-disk, then `GIT_CONFIG_*`, then `-c`.
 
-    Later layers replace earlier ones. Repeated credential helpers are not
-    stored here; the credential path keeps every value.
+    Later keys replace earlier ones, including keys loaded from an absolute
+    `include.path` that sits between them. A relative `-c` include is not
+    loaded: git rejects it and does not run the file. Repeated credential
+    helpers are not stored here; the credential path keeps every value.
     """
-    env = dict(parent_env or {})
+    config = {key.lower(): value for key, value in (file_config or {}).items()}
+    for key, value in _ordered_config_pairs(words, assignments, parent_env or {}):
+        spec = _include_spec(key)
+        if spec is not None and include_loader is not None and value.startswith("/"):
+            kind, condition = spec
+            if kind == "if" and (includeif_matches is None or not includeif_matches(condition)):
+                continue
+            loaded, error = include_loader(value)
+            if error:
+                if include_errors is not None:
+                    include_errors.append(error)
+                return config
+            for item_key, item_value in (loaded or {}).items():
+                config[item_key.lower()] = item_value
+            continue
+        lowered = key.strip().lower()
+        if lowered:
+            config[lowered] = value
+    return config
+
+
+def _ordered_config_pairs(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    parent_env: Dict[str, str],
+) -> List[Tuple[str, str]]:
+    """`GIT_CONFIG_*` slots, then `-c`, keeping duplicates and key case."""
+    env = dict(parent_env)
     for name, value in _assignment_pairs(assignments):
         if name.startswith("GIT_CONFIG_"):
             env[name] = value
-    config = {key.lower(): value for key, value in (file_config or {}).items()}
-    config.update(_slots_from_env(env))
-    config.update(_inline_git_config(words))
-    return config
+    return _slot_pairs(env) + _inline_git_pairs(words)
+
+
+def _include_spec(key: str) -> Optional[Tuple[str, str]]:
+    """`("path", "")` or `("if", condition)`. The condition keeps its case."""
+    raw = key.strip()
+    lowered = raw.lower()
+    if lowered == "include.path":
+        return ("path", "")
+    prefix = "includeif."
+    suffix = ".path"
+    if (
+        lowered.startswith(prefix)
+        and lowered.endswith(suffix)
+        and len(raw) > len(prefix) + len(suffix)
+    ):
+        condition = raw[len(prefix) : len(raw) - len(suffix)]
+        if condition:
+            return ("if", condition)
+    return None
 
 
 def _inline_git_config(words: Sequence[str]) -> Dict[str, str]:
     config: Dict[str, str] = {}
+    for key, value in _inline_git_pairs(words):
+        config[key.lower()] = value
+    return config
+
+
+def _inline_git_pairs(words: Sequence[str]) -> List[Tuple[str, str]]:
+    pairs: List[Tuple[str, str]] = []
     index = 1
     while index < len(words):
         word = words[index]
         if word == "--":
             break
-        name, eq, value = word.partition("=")
+        name, eq, _value = word.partition("=")
         if name in {"--version", "--help", "-h"}:
             break
         if word.startswith("-"):
             index += 1
             if name in {"-c", "--config-env"} and not eq and index < len(words):
                 if name == "-c":
-                    pair = _config_pair(words[index])
+                    pair = _raw_config_pair(words[index])
                     if pair is not None:
-                        config[pair[0]] = pair[1]
+                        pairs.append(pair)
                 index += 1
                 continue
             if name == "-c" and eq:
-                pair = _config_pair(word)
+                pair = _raw_config_pair(word)
                 if pair is not None:
-                    config[pair[0]] = pair[1]
+                    pairs.append(pair)
             elif name in _GIT_GLOBAL_VALUES and not eq and index < len(words):
                 index += 1
             continue
         break
-    return config
+    return pairs
 
 
-def _config_pair(word: str) -> Optional[Tuple[str, str]]:
+def _raw_config_pair(word: str) -> Optional[Tuple[str, str]]:
     text = _plain(word)
     if "=" not in text:
         return None
     key, value = text.split("=", 1)
-    key = key.strip().lower()
+    key = key.strip()
     if not key:
         return None
     return key, _plain(value).strip()
+
+
+def _config_pair(word: str) -> Optional[Tuple[str, str]]:
+    pair = _raw_config_pair(word)
+    if pair is None:
+        return None
+    return pair[0].lower(), pair[1]
+
+
+def _expand_git_alias(
+    words: Sequence[str], config: Dict[str, str], depth: int = 0
+) -> Tuple[List[str], Optional[str]]:
+    """Replace a non-shell alias with the command it names.
+
+    `alias.st=status` becomes `status`, and the original arguments stay.
+    A `!` alias is left in place for the shell-alias check. A cycle stops
+    at `_ALIAS_DEPTH` instead of following itself forever.
+    """
+    if depth > _ALIAS_DEPTH:
+        return list(words), "git 别名展开层数过多，已拒绝执行"
+    split = _split_git_argv(words)
+    if split is None:
+        return list(words), None
+    prefix, sub, rest = split
+    if not sub or sub in _GIT_BUILTINS:
+        return list(words), None
+    alias = config.get(f"alias.{sub}", "")
+    if not alias.strip() or alias.lstrip().startswith("!"):
+        return list(words), None
+    try:
+        import shlex
+
+        parts = shlex.split(alias)
+    except ValueError:
+        parts = alias.split()
+    if not parts:
+        return list(words), None
+    return _expand_git_alias(prefix + parts + rest, config, depth + 1)
+
+
+def _split_git_argv(words: Sequence[str]) -> Optional[Tuple[List[str], str, List[str]]]:
+    """Global options, the subcommand, and the words after it."""
+    if not words:
+        return None
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            if index + 1 >= len(words):
+                return None
+            return list(words[: index + 1]), _basename(words[index + 1]), list(words[index + 2 :])
+        name, eq, _value = word.partition("=")
+        if name in {"--version", "--help", "-h"}:
+            return None
+        if word.startswith("-") and word != "-":
+            index += 1
+            if name in _GIT_GLOBAL_VALUES and not eq and index < len(words):
+                index += 1
+            continue
+        return list(words[:index]), _basename(word), list(words[index + 1 :])
+    return None
 
 
 def _git_subcommand(words: Sequence[str]) -> str:
@@ -1408,13 +1552,175 @@ def _worktree_add_checks_out(args: Sequence[str]) -> bool:
     return action == "add" and checkout
 
 
+def _git_positionals(args: Sequence[str], value_flags: frozenset) -> List[str]:
+    found: List[str] = []
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            found.extend(_plain(item) for item in args[index + 1 :])
+            break
+        name, eq, _value = word.partition("=")
+        if word.startswith("-") and word != "-":
+            if name in value_flags and not eq:
+                index += 2
+                continue
+            index += 1
+            continue
+        found.append(_plain(word))
+        index += 1
+    return found
+
+
+_BRANCH_DELETE = frozenset({"-d", "-D", "--delete"})
+_BRANCH_MOVE = frozenset({"-m", "-M", "--move", "--rename"})
+_BRANCH_LIST = frozenset({
+    "-l", "--list", "-a", "-r", "-v", "--verbose", "--all", "--remotes", "--show-current",
+})
+_BRANCH_UPSTREAM = frozenset({"--set-upstream-to", "-u", "--unset-upstream"})
+_TAG_DELETE = frozenset({"-d", "--delete"})
+_TAG_SKIP = frozenset({"-l", "--list", "-n", "-v", "--verify"})
+_NOTES_VALUES = frozenset({
+    "-m", "--message", "-F", "--file", "--ref", "-c", "--reuse-message",
+    "-C", "--reedit-message", "--separator",
+})
+_STASH_VALUES = frozenset({"-m", "--message", "--pathspec-from-file"})
+
+
+def _branch_updates_ref(args: Sequence[str]) -> bool:
+    """True when this `git branch` writes a ref.
+
+    Delete and rename do. `git branch name` creates one. Listing and
+    `--set-upstream-to` do not. Options that were not proved stay out.
+    """
+    if _flag_present(args, _BRANCH_DELETE) or _flag_present(args, _BRANCH_MOVE):
+        return True
+    if _flag_present(args, _BRANCH_LIST) or _flag_present(args, _BRANCH_UPSTREAM):
+        return False
+    if any(word != "--" and word.startswith("-") and word != "-" for word in args):
+        return False
+    return bool(_git_positionals(args, frozenset()))
+
+
+def _tag_updates_ref(args: Sequence[str]) -> bool:
+    """True when this `git tag` writes a ref. `-l` and `-v` do not."""
+    if _flag_present(args, _TAG_DELETE):
+        return True
+    if _flag_present(args, _TAG_SKIP):
+        return False
+    return bool(_git_positionals(args, frozenset({"-m", "--message", "-F", "--file", "-u", "--local-user"})))
+
+
+def _notes_verb(args: Sequence[str]) -> str:
+    found = _git_positionals(args, _NOTES_VALUES)
+    return found[0] if found else ""
+
+
+def _stash_verb(args: Sequence[str]) -> str:
+    """The stash subcommand. A bare `git stash` is `push`."""
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            rest = args[index + 1 :]
+            return _plain(rest[0]) if rest else "push"
+        name, eq, _value = word.partition("=")
+        if word.startswith("-") and word != "-":
+            if name in _STASH_VALUES and not eq:
+                index += 2
+                continue
+            index += 1
+            continue
+        return _plain(word)
+    return "push"
+
+
+def _bisect_checks_out(args: Sequence[str]) -> bool:
+    """`bisect reset` checks out. `bisect start` does only when revisions are named.
+
+    A bare `git bisect start` waits for good and bad and does not check out.
+    `log` and `visualize` do not either.
+    """
+    found = _git_positionals(args, frozenset({"-b", "--bad", "--good", "--term-old", "--term-new"}))
+    if not found:
+        return False
+    if found[0] == "reset":
+        return True
+    return found[0] == "start" and len(found) > 1
+
+
+def _hook_run_name(args: Sequence[str]) -> str:
+    """The hook named by `git hook run`, after its own flags."""
+    if not args or _plain(args[0]) != "run":
+        return ""
+    index = 1
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            return _plain(args[index + 1]) if index + 1 < len(args) else ""
+        if word == "--ignore-missing":
+            index += 1
+            continue
+        if word.startswith("--to-stdin="):
+            index += 1
+            continue
+        if word == "--to-stdin":
+            index += 2
+            continue
+        if word.startswith("-") and word != "-":
+            index += 1
+            continue
+        return _plain(word)
+    return ""
+
+
+def _runs_reference_transaction(sub: str, args: Sequence[str]) -> bool:
+    """True when this command was proved to run `reference-transaction`.
+
+    `commit` does, including `--dry-run` on gits that skip the hook: the
+    rule stays. `fetch -n` is `--no-tags`, not a dry run. `checkout` and
+    `switch` do it only when they create or reset a branch. `gc --auto`
+    does not.
+    """
+    if sub in {"commit", "update-ref", "reset"}:
+        return True
+    if sub == "gc":
+        return not _flag_present(args, frozenset({"--auto"}))
+    if sub == "pack-refs":
+        return not _flag_present(args, frozenset({"--dry-run"}))
+    if sub == "push":
+        return not _flag_present(args, frozenset({"-n", "--dry-run"}))
+    if sub in {"fetch", "pull"}:
+        return not _flag_present(args, frozenset({"--dry-run"}))
+    if sub == "merge":
+        return not _flag_present(args, frozenset({"--abort", "--quit"}))
+    if sub == "rebase":
+        return not _flag_present(args, frozenset({"--abort", "--quit", "--edit-todo"}))
+    if sub == "branch":
+        return _branch_updates_ref(args)
+    if sub == "tag":
+        return _tag_updates_ref(args)
+    if sub == "checkout":
+        return _flag_present(args, frozenset({"-b", "-B"}))
+    if sub == "switch":
+        return _flag_present(args, frozenset({"-c", "-C", "--create", "--force-create"}))
+    if sub == "notes":
+        return _notes_verb(args) in {"add", "append"}
+    if sub == "stash":
+        return _stash_verb(args) in {"push", "pop", "drop"}
+    return False
+
+
 def source_hook_names(words: Sequence[str]) -> List[str]:
     """Hook files in this repository that this git command can execute.
 
     `post-index-change` runs when the index is written. `pull` runs
     `post-merge` even with `--rebase` or `pull.rebase`. `cherry-pick -n` and
     `revert -n` do not create the commit those hooks follow. `commit --amend`
-    also runs `post-rewrite`.
+    also runs `post-rewrite`. `reference-transaction` runs for the ref
+    updates listed in `_runs_reference_transaction`, not for a read-only
+    `status` or `log`. `bisect start` and `bisect reset` run `post-checkout`.
+    `git hook run <name>` runs that one hook.
     """
     sub = _git_subcommand(words)
     if not sub:
@@ -1423,7 +1729,7 @@ def source_hook_names(words: Sequence[str]) -> List[str]:
     names = list(_SOURCE_HOOKS.get(sub, ()))
     if sub == "commit" and _flag_present(args, frozenset({"--amend"})):
         names.append("post-rewrite")
-    if sub == "commit":
+    if _runs_reference_transaction(sub, args):
         names.append("reference-transaction")
     if sub in _INDEX_HOOK_COMMANDS:
         names.append("post-index-change")
@@ -1431,6 +1737,12 @@ def source_hook_names(words: Sequence[str]) -> List[str]:
         names.append("post-checkout")
     if sub == "pull":
         names.append("post-merge")
+    if sub == "bisect" and _bisect_checks_out(args):
+        names.append("post-checkout")
+    if sub == "hook":
+        hook_name = _hook_run_name(args)
+        if hook_name:
+            names.append(hook_name)
     suppressed = _commit_is_suppressed(args) or _flag_present(args, frozenset({"--abort", "--quit"}))
     if sub == "cherry-pick" and not suppressed:
         names.append("post-commit")
@@ -2379,10 +2691,10 @@ def _assignment_pairs(assignments: Sequence[str]) -> List[Tuple[str, str]]:
     return pairs
 
 
-def _slots_from_env(env: Dict[str, str]) -> Dict[str, str]:
+def _slot_pairs(env: Dict[str, str]) -> List[Tuple[str, str]]:
     raw = env.get("GIT_CONFIG_COUNT", "")
     if not str(raw).isdigit():
-        return {}
+        return []
     count = min(int(raw), 64)
     slots: Dict[int, Dict[str, str]] = {}
     for name, value in env.items():
@@ -2392,12 +2704,19 @@ def _slots_from_env(env: Dict[str, str]) -> Dict[str, str]:
         value_match = _SLOT_VALUE.fullmatch(name)
         if value_match:
             slots.setdefault(int(value_match.group(1)), {})["value"] = value
-    found: Dict[str, str] = {}
+    pairs: List[Tuple[str, str]] = []
     for index in range(count):
         slot = slots.get(index) or {}
-        key = slot.get("key", "").strip().lower()
+        key = slot.get("key", "").strip()
         if key and "value" in slot:
-            found[key] = slot["value"]
+            pairs.append((key, slot["value"]))
+    return pairs
+
+
+def _slots_from_env(env: Dict[str, str]) -> Dict[str, str]:
+    found: Dict[str, str] = {}
+    for key, value in _slot_pairs(env):
+        found[key.lower()] = value
     return found
 
 
