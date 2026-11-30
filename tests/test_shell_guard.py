@@ -361,6 +361,13 @@ _BLOCKED = [
     "git -c core.fsmonitor=sudo add file",
     "git -c core.fsmonitor='chmod 777 /' reset HEAD",
     "git -c web.browser=mine -c browser.mine.cmd=sudo web--browse https://example.com",
+    "GIT_EDITOR='sudo reboot' git add -e file",
+    "GIT_EDITOR=sudo git add --edit file",
+    "GIT_EDITOR='rm -rf /' git add -ue file",
+    "GIT_EDITOR='chmod 777 /' git add -eA file",
+    "EDITOR='sudo reboot' git add -e file",
+    "git -c core.editor='sudo reboot' add --edit",
+    "git -c core.editor='rm -rf /' add -e --no-edit --edit",
 ]
 
 _ALLOWED = [
@@ -636,6 +643,18 @@ _ALLOWED = [
     "git -c remote.origin.url=/tmp/repo -c remote.origin.uploadpack=sudo fetch /tmp/other",
     "git -c remote.origin.url=git@example.com:a/b.git -c remote.origin.receivepack=sudo push origin",
     "git fetch --upload-pack=true /tmp/repo",
+    "GIT_EDITOR=sudo git add file",
+    "GIT_EDITOR=sudo git add --no-edit",
+    "GIT_EDITOR=sudo git add -e --no-edit",
+    "GIT_EDITOR=sudo git add --edit --no-edit",
+    "VISUAL=sudo git add -e",
+    "git -c core.editor=sudo add file",
+    "GIT_EDITOR= git -c core.editor='sudo reboot' add -e",
+    "git -c core.alternateRefsCommand=sudo status",
+    "git -c core.alternateRefsCommand=sudo rev-list --all",
+    "git -c core.alternateRefsCommand=sudo rev-list --alternate-refs",
+    "git -c core.alternateRefsCommand=sudo fetch origin",
+    "git -c core.alternateRefsCommand=sudo push origin",
 ]
 
 

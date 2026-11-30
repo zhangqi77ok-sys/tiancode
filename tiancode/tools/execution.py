@@ -1593,7 +1593,8 @@ def is_dangerous_command(command: str | List[str], *, _depth: int = 0) -> bool:
     `commit --trailer` and `interpret-trailers --trailer` run `trailer.*.cmd`.
     `difftool.<tool>.cmd` runs when the difftool prompt is off.
     `git filter-branch` filters and the editors behind `git config --edit`,
-    `notes append`/`edit`, and `merge`/`cherry-pick`/`revert --edit` are too.
+    `notes append`/`edit`, `git add -e`/`--edit`, and
+    `merge`/`cherry-pick`/`revert --edit` are too.
     A pipe into `python` or `node` with no script runs that pipe as the
     program, and so does a pipe into `groff -U` or `pic -U`. `awk` `system`,
     `sed` `e`, `sqlite3 .shell`, `find -exec`, `xargs`, an ansible ad-hoc

@@ -195,9 +195,17 @@ def _git_reason(
     received = _push_receive_reason(words, assignments, loaded, parent, cwd, root)
     if received:
         return received
+    alternate = _alternate_refs_reason(words, assignments, loaded, parent, cwd, root)
+    if alternate:
+        return alternate
     return _hook_reason(words, cwd, root, loaded, assignments, parent)
 
 
+_SHA = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+_ALT_MESSAGE = "git 的备用引用命令会执行高危命令，已拒绝执行"
+_PUSH_SEND_FLAGS = frozenset({"--all", "--mirror", "--tags", "--follow-tags"})
+_PUSH_DELETE_FLAGS = frozenset({"--delete", "-d"})
+_ALT_FETCH = frozenset({"fetch", "pull", "fetch-pack"})
 _ATTR_DRIVER = re.compile(r"(?:^|\s)(filter|diff|merge)=([A-Za-z0-9_.-]+)")
 _MAX_ATTR_FILES = 32
 
@@ -229,7 +237,10 @@ def _git_attribute_reason(
     `cat-file -p`, `--batch`, and passing both conversion flags do not.
     `diff.<name>.command` runs for `git diff`.
     `merge.<name>.driver` runs for `git merge`, `cherry-pick`, `rebase`,
-    `am -3`, and `stash apply`/`pop`. A worktree `git diff` runs `clean`;
+    `am -3`, `apply --3way`/`-3`, and `stash apply`/`pop`. A patch that
+    applies without the three-way fallback does not run the driver; the guard
+    still refuses when three-way is left on, the same way `am -3` does.
+    A worktree `git diff` runs `clean`;
     `--cached` and a two-commit diff do not. `hash-object` runs `clean`
     for a path unless `--no-filters`. `read-tree --reset -u` and
     `--prefix -u`, and `sparse-checkout set`, run `smudge`.
@@ -291,7 +302,7 @@ def _git_attribute_reason(
     # runs `diff.external` and does not run the attribute command.
     external = sub == "diff"
     merge_driver = sub in {"merge", "cherry-pick", "rebase"} or stash_action in {"apply", "pop"}
-    if sub == "am" and _am_three_way(args):
+    if sub in {"am", "apply"} and _am_three_way(args):
         merge_driver = True
     # `status` still runs `clean`. A process filter replaces that clean command.
     # Git 2.56 also starts that process for `git status` when a filtered file is dirty.
@@ -464,7 +475,11 @@ def _hash_object_filters(args: Sequence[str]) -> bool:
 
 
 def _am_three_way(args: Sequence[str]) -> bool:
-    """`git am -3` / `--3way` can run a merge driver. A plain `am` does not."""
+    """`git am` and `git apply` run a merge driver when three-way is left on.
+
+    `-3` / `--3way` turn it on. `--no-3way` turns it off. The last one wins.
+    A plain `am` or `apply` does not.
+    """
     enabled = False
     for word in args:
         if word == "--":
@@ -959,6 +974,31 @@ def _clone_template_reason(
 _PUSH_VALUE_FLAGS = frozenset({"-o", "--push-option"})
 
 
+def _push_remote_and_refspecs(args: Sequence[str]) -> Tuple[str, List[str]]:
+    """The remote this push names, and the refspecs after it."""
+    remote = ""
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            rest = list(args[index + 1 :])
+            if not remote:
+                remote = rest[0] if rest else ""
+                return remote, rest[1:]
+            return remote, rest
+        name, eq, value = word.partition("=")
+        if name == "--repo":
+            remote = value if eq else (args[index + 1] if index + 1 < len(args) else "")
+            start = index + 1 if eq else index + 2
+            return remote, _positionals(args[start:], _PUSH_VALUE_FLAGS)
+        if word.startswith("-") and word != "-":
+            index += 2 if name in _PUSH_VALUE_FLAGS and not eq and index + 1 < len(args) else 1
+            continue
+        remote = word
+        return remote, _positionals(args[index + 1 :], _PUSH_VALUE_FLAGS)
+    return remote, []
+
+
 def _push_receive_reason(
     words: Sequence[str],
     assignments: Sequence[str],
@@ -979,23 +1019,7 @@ def _push_receive_reason(
     args = _git_args(words)
     if any(word.split("=", 1)[0] in {"-n", "--dry-run"} for word in args):
         return None
-    remote = ""
-    index = 0
-    while index < len(args):
-        word = args[index]
-        if word == "--":
-            rest = args[index + 1 :]
-            remote = rest[0] if rest else ""
-            break
-        name, eq, value = word.partition("=")
-        if name == "--repo":
-            remote = value if eq else (args[index + 1] if index + 1 < len(args) else "")
-            break
-        if word.startswith("-") and word != "-":
-            index += 2 if name in _PUSH_VALUE_FLAGS and not eq and index + 1 < len(args) else 1
-            continue
-        remote = word
-        break
+    remote, _refspecs = _push_remote_and_refspecs(args)
     config = _merged_git_config(words, file_config, assignments, parent)
     target = _push_local_repo(remote, config, cwd)
     if target is None:
@@ -1092,6 +1116,432 @@ def _receive_hooks_directory(path: Path) -> Optional[Path]:
     if (path / "HEAD").is_file() and (path / "objects").is_dir():
         return path / "hooks"
     return None
+
+
+def _alternate_refs_reason(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    file_config: Dict[str, str],
+    parent: Dict[str, str],
+    cwd: Path,
+    root: Path,
+) -> Optional[str]:
+    """Block `core.alternateRefsCommand` when this command would run it.
+
+    The value is a shell command. `rev-list --alternate-refs`, `fetch`,
+    `pull`, `fetch-pack`, and `remote update` run it only when
+    `objects/info/alternates` names another repository. `push` and
+    `receive-pack` run it on the receiving repository because the quarantine
+    directory is itself an alternate, so no alternates file is required.
+    A fast-forward and a new branch both run it. `--dry-run`, an
+    already-up-to-date push, a delete, and `push` with no upstream do not.
+    `clone` does not. The client's `-c` does not change the receiving
+    repository. Shallow and grafted alternates run on Git 2.43; a newer git
+    skips them, and this check does not, so the rule does not depend on the
+    installed version.
+    """
+    from tiancode.tools.execution import is_dangerous_command
+    from tiancode.tools.hidden_exec import (
+        _flag_present,
+        _git_args,
+        _git_subcommand,
+        effective_git_config,
+    )
+
+    sub = _git_subcommand(words)
+    if sub == "push":
+        return _push_alternate_reason(words, assignments, file_config, parent, cwd, root)
+    config = effective_git_config(words, assignments, file_config, parent)
+    command = config.get("core.alternaterefscommand", "").strip()
+    if not command or not is_dangerous_command(command):
+        return None
+    if sub == "receive-pack":
+        return _ALT_MESSAGE
+    if not _reads_user_alternates(words, config):
+        return None
+    git_dir, dir_error = _git_dir(cwd)
+    if dir_error:
+        return dir_error
+    if git_dir is None:
+        return None
+    status = _user_alternate_status(git_dir)
+    if status == "yes":
+        return _ALT_MESSAGE
+    if status == "symlink":
+        return "objects/info/alternates 是符号链接，已拒绝执行"
+    if status == "unreadable":
+        return "objects/info/alternates 无法作为普通文件读取，已拒绝执行"
+    return None
+
+
+def _reads_user_alternates(words: Sequence[str], config: Dict[str, str]) -> bool:
+    from tiancode.tools.hidden_exec import _flag_present, _git_args, _git_subcommand
+
+    sub = _git_subcommand(words)
+    if sub in _ALT_FETCH:
+        return True
+    if sub == "rev-list":
+        return _flag_present(_git_args(words), frozenset({"--alternate-refs"}))
+    if sub == "remote":
+        return _remote_update_fetches(words, config)
+    return False
+
+
+def _remote_update_fetches(words: Sequence[str], config: Dict[str, str]) -> bool:
+    """`git remote update` fetches only remotes that are actually configured."""
+    from tiancode.tools.hidden_exec import _git_args
+
+    args = _git_args(words)
+    action = ""
+    names: List[str] = []
+    seen = False
+    index = 0
+    while index < len(args):
+        word = args[index]
+        if word == "--":
+            rest = list(args[index + 1 :])
+            if not seen and rest:
+                action = rest[0]
+                names.extend(rest[1:])
+            else:
+                names.extend(rest)
+            break
+        if word.startswith("-") and word != "-":
+            index += 1
+            continue
+        if not seen:
+            action = word
+            seen = True
+        else:
+            names.append(word)
+        index += 1
+    if action != "update":
+        return False
+    if names:
+        return any(config.get(f"remote.{name.lower()}.url", "").strip() for name in names)
+    return any(
+        key.startswith("remote.") and key.endswith(".url") and value.strip()
+        for key, value in config.items()
+    )
+
+
+def _push_alternate_reason(
+    words: Sequence[str],
+    assignments: Sequence[str],
+    file_config: Dict[str, str],
+    parent: Dict[str, str],
+    cwd: Path,
+    root: Path,
+) -> Optional[str]:
+    from tiancode.tools.execution import is_dangerous_command
+    from tiancode.tools.hidden_exec import _flag_present, _git_args, effective_git_config
+
+    args = _git_args(words)
+    if any(word.split("=", 1)[0] in {"-n", "--dry-run"} for word in args):
+        return None
+    # A delete does not talk to receive-pack. `--all` beside it still might.
+    if _flag_present(args, _PUSH_DELETE_FLAGS) and not _flag_present(args, _PUSH_SEND_FLAGS):
+        return None
+    source_config = effective_git_config(words, assignments, file_config, parent)
+    remote, _refspecs = _push_remote_and_refspecs(args)
+    target = _push_local_repo(remote, source_config, cwd)
+    if target is None or target.is_symlink() or not _within(root, target):
+        return None
+    git_dir, dir_error = _repository_git_dir(target)
+    if dir_error:
+        return dir_error
+    if git_dir is None:
+        return None
+    common = _common_git_dir(git_dir)
+    loaded, _helpers, include_error = _load_git_config(common / "config", depth=0, seen=set())
+    if include_error:
+        return include_error
+    command = loaded.get("core.alternaterefscommand", "").strip()
+    if not command or not is_dangerous_command(command):
+        return None
+    source_git, source_error = _git_dir(cwd)
+    if source_error or source_git is None:
+        return _ALT_MESSAGE
+    if _push_may_receive(args, source_git, common, source_config):
+        return _ALT_MESSAGE
+    return None
+
+
+def _repository_git_dir(path: Path) -> Tuple[Optional[Path], Optional[str]]:
+    """Git directory of a push target. A bare repository is its own git dir."""
+    if path.is_symlink():
+        return None, "推送目标是符号链接，已拒绝执行"
+    entry = path / ".git"
+    if entry.exists() or entry.is_symlink():
+        return _git_dir(path)
+    head = path / "HEAD"
+    if head.is_symlink():
+        return None, "推送目标的 HEAD 是符号链接，已拒绝执行"
+    if head.is_file() and (path / "objects").is_dir():
+        return path, None
+    return None, None
+
+
+def _push_may_receive(
+    args: Sequence[str],
+    source: Path,
+    dest: Path,
+    config: Dict[str, str],
+) -> bool:
+    """True when this push can hand a pack to receive-pack.
+
+    Deletes were proved not to. An up-to-date ref was proved not to. A
+    missing upstream makes `git push` fail before it talks to the remote.
+    """
+    from tiancode.tools.hidden_exec import _flag_present
+
+    if _flag_present(args, _PUSH_SEND_FLAGS):
+        return True
+    remote, refspecs = _push_remote_and_refspecs(args)
+    if not refspecs:
+        return _default_push_may_receive(source, dest, config, remote)
+    return any(_refspec_may_receive(spec, source, dest) for spec in refspecs)
+
+
+def _configured_remote_names(config: Dict[str, str]) -> set:
+    names = set()
+    for key, value in config.items():
+        if key.startswith("remote.") and key.endswith(".url") and value.strip():
+            name = key[len("remote.") : -len(".url")]
+            if name:
+                names.add(name)
+    return names
+
+
+def _central_remote_name(config: Dict[str, str], upstream: str) -> str:
+    """The remote `simple` treats as the centralized one.
+
+    Pushing that name with no upstream errors before git connects. A path,
+    or any other name, is a triangular push once some remote is configured.
+    With no remotes at all, a raw path errors too.
+    """
+    if upstream:
+        return upstream
+    if "origin" in _configured_remote_names(config):
+        return "origin"
+    names = _configured_remote_names(config)
+    if len(names) == 1:
+        return next(iter(names))
+    return ""
+
+
+def _default_push_may_receive(
+    source: Path,
+    dest: Path,
+    config: Dict[str, str],
+    remote_arg: str,
+) -> bool:
+    """Whether `git push` with no refspec can update the destination.
+
+    `nothing` never pushes. `current` pushes this branch. `simple` with no
+    upstream does not push to its central remote, and does not push a raw
+    path when the source has no remotes. A path is pushed as the current
+    branch once any remote exists. Pushing the upstream's own name uses that
+    upstream and stops when the branch names differ. `upstream` elsewhere
+    may still push. Tips that differ are treated as a possible update: a
+    rejected non-fast-forward was proved not to run the command, but telling
+    it from a fast-forward would mean walking history.
+    """
+    branch = _head_branch(source)
+    if not branch:
+        return True
+    default = config.get("push.default", "simple").strip().lower() or "simple"
+    if default == "nothing":
+        return False
+    same = f"refs/heads/{branch}"
+    if default == "current":
+        return _tips_differ(source, dest, same)
+    upstream = config.get(f"branch.{branch.lower()}.remote", "").strip()
+    merge = config.get(f"branch.{branch.lower()}.merge", "").strip()
+    has_upstream = bool(upstream and merge)
+    if default not in {"simple", "upstream"}:
+        return True
+    if not remote_arg:
+        if not has_upstream:
+            return False
+        return _upstream_push_may_receive(source, dest, branch, merge, default)
+    central = _central_remote_name(config, upstream)
+    if default == "simple" and remote_arg == central and remote_arg != upstream:
+        return False
+    if has_upstream and remote_arg == upstream:
+        return _upstream_push_may_receive(source, dest, branch, merge, default)
+    if default == "upstream":
+        return True
+    if not _configured_remote_names(config):
+        return False
+    return _tips_differ(source, dest, same)
+
+
+def _upstream_push_may_receive(
+    source: Path,
+    dest: Path,
+    branch: str,
+    merge: str,
+    default: str,
+) -> bool:
+    merge_ref = merge if merge.startswith("refs/") else f"refs/heads/{merge}"
+    if default == "simple":
+        tracked = merge_ref.removeprefix("refs/heads/")
+        if not merge_ref.startswith("refs/heads/") or tracked != branch:
+            return False
+    return _tips_differ(source, dest, merge_ref)
+
+
+def _tips_differ(source: Path, dest: Path, ref: str) -> bool:
+    src = _ref_sha(source, "HEAD")
+    dst = _ref_sha(dest, ref)
+    return not (src and dst and src == dst)
+
+
+def _refspec_may_receive(spec: str, source: Path, dest: Path) -> bool:
+    text = spec.strip()
+    if text.startswith("+"):
+        text = text[1:]
+    if not text:
+        return True
+    src, sep, dst = text.partition(":")
+    if sep and not src.strip():
+        return False
+    src_sha, full = _resolve_pushed_ref(source, src.strip())
+    if not src_sha or not full:
+        return True
+    target = dst.strip() if sep else full
+    dest_sha = _resolve_dest_ref(dest, target)
+    if not dest_sha:
+        return True
+    return dest_sha != src_sha
+
+
+def _resolve_pushed_ref(git_dir: Path, name: str) -> Tuple[Optional[str], str]:
+    if name == "HEAD":
+        branch = _head_branch(git_dir)
+        return _ref_sha(git_dir, "HEAD"), (f"refs/heads/{branch}" if branch else "")
+    if name.startswith("refs/"):
+        return _ref_sha(git_dir, name), name
+    for prefix in ("refs/heads/", "refs/tags/"):
+        full = prefix + name
+        sha = _ref_sha(git_dir, full)
+        if sha:
+            return sha, full
+    return None, ""
+
+
+def _resolve_dest_ref(git_dir: Path, name: str) -> Optional[str]:
+    if not name:
+        return None
+    if name.startswith("refs/"):
+        return _ref_sha(git_dir, name)
+    for prefix in ("refs/heads/", "refs/tags/"):
+        sha = _ref_sha(git_dir, prefix + name)
+        if sha:
+            return sha
+    return None
+
+
+def _head_branch(git_dir: Path) -> str:
+    text, error = _read_trusted(git_dir / "HEAD")
+    if error or not text:
+        return ""
+    line = text.strip()
+    prefix = "ref: refs/heads/"
+    if line.startswith(prefix):
+        return line[len(prefix) :].strip()
+    return ""
+
+
+def _ref_sha(git_dir: Path, ref: str) -> Optional[str]:
+    return _follow_ref(git_dir, _common_git_dir(git_dir), ref, 0)
+
+
+def _follow_ref(git_dir: Path, common: Path, ref: str, depth: int) -> Optional[str]:
+    if depth > 8 or not ref:
+        return None
+    base = git_dir if ref == "HEAD" else common
+    text, error = _read_trusted(base / ref)
+    if error:
+        return None
+    if text and text.strip():
+        line = text.strip().splitlines()[0].strip()
+        if line.startswith("ref:"):
+            return _follow_ref(git_dir, common, line.split(":", 1)[1].strip(), depth + 1)
+        token = line.split()[0]
+        if _SHA.fullmatch(token):
+            return token.lower()
+    packed, packed_error = _read_trusted(common / "packed-refs")
+    if packed_error or not packed:
+        return None
+    for line in packed.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("^"):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2 and parts[1] == ref and _SHA.fullmatch(parts[0]):
+            return parts[0].lower()
+    return None
+
+
+def _common_git_dir(git_dir: Path) -> Path:
+    text, error = _read_trusted(git_dir / "commondir")
+    if error or not text or not text.strip():
+        return git_dir
+    path = Path(text.strip())
+    if not path.is_absolute():
+        path = git_dir / path
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return git_dir
+    return resolved if resolved.is_dir() else git_dir
+
+
+def _user_alternate_status(git_dir: Path) -> str:
+    """`yes` when an alternates line is another repository git will ask.
+
+    Relative paths are relative to the objects directory. A quoted line is
+    one path. The repository's own objects directory does not count, and a
+    path must end in `objects` with a sibling `refs` directory.
+    """
+    common = _common_git_dir(git_dir)
+    objects = common / "objects"
+    alt = objects / "info" / "alternates"
+    if alt.is_symlink():
+        return "symlink"
+    text, error = _read_trusted(alt)
+    if error == "link":
+        return "symlink"
+    if error:
+        return "unreadable"
+    if not text:
+        return "no"
+    try:
+        own = objects.resolve()
+    except OSError:
+        own = objects
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw or raw.startswith("#"):
+            continue
+        if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+            raw = raw[1:-1]
+        path = Path(raw)
+        if not path.is_absolute():
+            path = objects / path
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if not resolved.is_dir() or resolved.name != "objects":
+            continue
+        if resolved == own:
+            continue
+        if (resolved.parent / "refs").is_dir():
+            return "yes"
+    return "no"
 
 
 def _merged_git_config(
