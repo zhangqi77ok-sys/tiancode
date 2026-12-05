@@ -133,6 +133,10 @@ class TianCodeEngine:
             usage_tracker=self.usage_tracker,
             model_name=settings.model,
         )
+        # 后台常驻进程管理器：工作区切换后新进程自动使用最新目录
+        from tiancode.tools.bg_process import BackgroundProcessManager
+
+        self.bg_processes = BackgroundProcessManager(lambda: self.settings.work_dir)
 
         # 3. Dynamic Skills & Project Rules Extension
         from tiancode.core.project_rules import ProjectRulesLoader
@@ -212,6 +216,7 @@ class TianCodeEngine:
     def _register_tools(self) -> None:
         """Rebuild all engine tool closures from current settings."""
         from tiancode.skills.loader import create_skill_tools
+        from tiancode.tools.bg_process import create_background_tools
         from tiancode.tools.git_ops import create_git_tools
         from tiancode.tools.memory_ops import create_memory_tools
         from tiancode.tools.plan_ops import create_plan_tools
@@ -232,6 +237,7 @@ class TianCodeEngine:
             *create_skill_tools(self.skill_loader),
             *create_git_tools(self.settings.work_dir),
             *create_execution_tools(self.settings.work_dir, self.settings.timeout_seconds),
+            *create_background_tools(self.bg_processes),
             *create_plan_tools(self.planner),
             *create_subagent_tools(self.subagent_runner),
             *create_memory_tools(self),
@@ -546,7 +552,9 @@ class TianCodeEngine:
             self.tool_dispatcher.reset_loop_guard()
 
     def close(self) -> None:
-        """Release external transports and managed child processes."""
+        """Release external transports, background processes, and managed child processes."""
+        if hasattr(self, "bg_processes"):
+            self.bg_processes.stop_all()
         self.mcp.close()
 
     def generate_commit_message(self, task_description: str, diff_text: str) -> str:

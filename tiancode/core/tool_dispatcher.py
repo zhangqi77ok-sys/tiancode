@@ -20,6 +20,14 @@ READ_ONLY_TOOLS: FrozenSet[str] = frozenset({
     "git_status",
     "git_diff",
     "invoke_subagent",
+    "read_background_output",
+    "list_background_processes",
+})
+
+# 轮询类工具以相同参数重复调用是正常行为（如反复查看 dev server 日志），不计入死循环熔断
+LOOP_EXEMPT_TOOLS: FrozenSet[str] = frozenset({
+    "read_background_output",
+    "list_background_processes",
 })
 
 DEFAULT_MAX_WORKERS = 4
@@ -213,7 +221,8 @@ class SafeToolDispatcher:
         for idx, tc in enumerate(tool_calls):
             name = str(tc.get("name", "unknown"))
             args = self._parse_args(tc.get("args"))
-            if self._loop_detector.would_block(name, args):
+            loop_exempt = name in LOOP_EXEMPT_TOOLS
+            if not loop_exempt and self._loop_detector.would_block(name, args):
                 results_by_idx[idx] = self._build_loop_breaker_msg(tc)
                 continue
             if self._permission_guard is not None:
@@ -221,7 +230,8 @@ class SafeToolDispatcher:
                 if not check_res.allowed:
                     results_by_idx[idx] = self._build_permission_denied_msg(tc, check_res.reason)
                     continue
-            self._loop_detector.record(name, args)
+            if not loop_exempt:
+                self._loop_detector.record(name, args)
             allowed.append((idx, tc))
 
         if allowed:

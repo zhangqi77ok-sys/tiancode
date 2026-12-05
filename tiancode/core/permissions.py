@@ -63,6 +63,9 @@ SAFE_READ_TOOLS = frozenset({
     "web_fetch",
     "git_status",
     "git_diff",
+    "read_background_output",
+    "list_background_processes",
+    "stop_background",
 })
 
 # Plan mutations change the long-task board the agent follows. Read-only mode

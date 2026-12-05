@@ -2064,21 +2064,26 @@ def _package_script_in_text(command: str, work_dir: Path) -> str | None:
     return None
 
 
-def execute_shell_command(command: str, work_dir: Path, timeout: int = 30) -> ExecutionResult:
-    """Execute arbitrary shell command in work_dir with timeout, safety checks, and env scrubbing."""
+def shell_block_reason(command: str, work_dir: Path) -> str | None:
+    """Return the guardrail reason blocking a shell command, or None when it may run."""
     if is_dangerous_command(command):
-        return _blocked_result("检测到高危系统破坏性命令，执行已被阻止！")
+        return "检测到高危系统破坏性命令，执行已被阻止！"
     reason = package_script_block_reason(command, work_dir)
     if reason:
-        return _blocked_result(reason)
+        return reason
     from tiancode.core.recipe_guard import recipe_block_reason
 
     reason = recipe_block_reason(command, work_dir)
     if reason:
-        return _blocked_result(reason)
+        return reason
     from tiancode.core.launch_guard import launch_block_reason
 
-    reason = launch_block_reason(command, work_dir)
+    return launch_block_reason(command, work_dir)
+
+
+def execute_shell_command(command: str, work_dir: Path, timeout: int = 30) -> ExecutionResult:
+    """Execute arbitrary shell command in work_dir with timeout, safety checks, and env scrubbing."""
+    reason = shell_block_reason(command, work_dir)
     if reason:
         return _blocked_result(reason)
     return _run_managed_process(command, work_dir, use_shell=True, timeout=timeout)
@@ -2095,7 +2100,7 @@ def create_execution_tools(work_dir: Path, timeout: int = 30) -> List["BaseTool"
 
     @tool
     def shell(command: str) -> str:
-        """在当前项目工作区执行系统终端命令（如 pytest、python、git、pip、npm 等），返回 Exit Code、耗时和标准输出/错误。"""
+        """在当前项目工作区执行系统终端命令（如 pytest、python、git、pip、npm 等），返回 Exit Code、耗时和标准输出/错误。常驻进程（dev server、watch、长时间服务）请改用 shell_background，避免阻塞到超时。"""
         t0 = time.perf_counter()
         res = execute_shell_command(command, work_dir=work_dir, timeout=timeout)
         elapsed = time.perf_counter() - t0
