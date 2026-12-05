@@ -1,6 +1,7 @@
 """Main CLI entrypoint for TianCode."""
 
 import argparse
+import contextlib
 import importlib
 import sys
 import time
@@ -105,6 +106,19 @@ def build_parser() -> argparse.ArgumentParser:
         dest="read_only",
         action="store_true",
         help="只读安全模式，禁止所有写入、修改、删除与命令执行",
+    )
+    parser.add_argument(
+        "--print", "-p",
+        dest="print_mode",
+        action="store_true",
+        help="无头模式：不进入交互、不弹审批，只把最终结果写入 stdout（任务可来自参数或标准输入）",
+    )
+    parser.add_argument(
+        "--output-format",
+        dest="output_format",
+        choices=("text", "json", "stream-json"),
+        default="text",
+        help="无头输出格式：text 纯文本 / json 单个结果对象 / stream-json 逐事件 JSON Lines（非 text 时自动启用无头模式）",
     )
     parser.add_argument(
         "--version", "-v",
@@ -248,10 +262,60 @@ def _run_oneshot_task(engine: Any, task_str: str, thread_id: str) -> None:
         _sym("report_persist_error", "tiancode.core.stream_events")(engine)
 
 
+def _is_headless(args: argparse.Namespace) -> bool:
+    """Headless when -p is given or a machine-readable output format is requested."""
+    return bool(getattr(args, "print_mode", False)) or getattr(args, "output_format", "text") != "text"
+
+
+def _resolve_task_text(args: argparse.Namespace, headless: bool) -> str:
+    """Task from positional args, or from piped stdin in headless mode."""
+    if args.task:
+        return " ".join(args.task)
+    if headless and not sys.stdin.isatty():
+        return sys.stdin.read().strip()
+    return ""
+
+
+def _run_eval(engine: Any, args: argparse.Namespace, perm_mode: Any) -> None:
+    """Run the local benchmark suite (eval subcommand)."""
+    pm = _sym("PermissionMode", "tiancode.core.permissions")
+    if perm_mode is not pm.READ_ONLY:
+        engine.set_permission_mode(pm.AUTO)
+    from tiancode.eval.runner import BenchmarkRunner
+    pids = args.task[1:] if len(args.task) > 1 else None
+    _sym("TerminalFormatter", "tiancode.cli.formatter").print_info("⚡ 正在启动 TianCode 自动化基准评测 (SWE-bench 体系)...")
+    print(BenchmarkRunner(engine=engine).run_suite(problem_ids=pids).format_table())
+
+
+def _dispatch(engine: Any, args: argparse.Namespace, perm_mode: Any, headless: bool, real_stdout: Any) -> None:
+    """Route to eval, headless, one-shot, or interactive REPL."""
+    if args.task and args.task[0] == "eval":
+        _run_eval(engine, args, perm_mode)
+        return
+    resumed_session_id = _resolve_resumed_session(engine, args)
+    task_str = _resolve_task_text(args, headless)
+    if headless:
+        if not task_str:
+            sys.stderr.write("❌ 无头模式需要提供任务指令（命令行参数或标准输入）。\n")
+            sys.exit(2)
+        from tiancode.cli.headless import run_headless_task
+
+        thread_id = resumed_session_id or f"headless_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        sys.exit(run_headless_task(engine, task_str, thread_id, args.output_format, out=real_stdout))
+    if task_str:
+        thread_id = resumed_session_id or f"oneshot_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        _run_oneshot_task(engine, task_str, thread_id)
+    elif resumed_session_id:
+        _sym("start_repl", "tiancode.cli.repl")(engine, session_id=resumed_session_id)
+    else:
+        _sym("start_repl", "tiancode.cli.repl")(engine)
+
+
 def main() -> None:
     """CLI execution entrypoint."""
     parser = build_parser()
     args = parser.parse_args()
+    headless = _is_headless(args)
 
     work_dir = Path(args.work_dir).resolve()
     settings = _sym("Settings", "tiancode.config.settings").load(
@@ -266,38 +330,24 @@ def main() -> None:
         settings.max_context_chars = args.max_chars
 
     if not settings.api_key:
+        if headless:
+            sys.stderr.write("❌ 无头模式下未配置 API Key，请通过 --key 或 TIANCODE_API_KEY 提供。\n")
+            sys.exit(2)
         settings = _sym("prompt_setup_wizard", "tiancode.config.settings")(settings)
 
-    engine = _sym("TianCodeEngine", "tiancode.core.engine")(settings=settings)
-    try:
-        perm_mode = _resolve_permission_mode(args)
-        if hasattr(engine, "set_permission_mode"):
-            engine.set_permission_mode(perm_mode, prompt_fn=_terminal_approval_prompt)
-
-        if args.task and args.task[0] == "eval":
-            pm = _sym("PermissionMode", "tiancode.core.permissions")
-            if perm_mode is not pm.READ_ONLY:
-                engine.set_permission_mode(pm.AUTO)
-            from tiancode.eval.runner import BenchmarkRunner
-            pids = args.task[1:] if len(args.task) > 1 else None
-            _sym("TerminalFormatter", "tiancode.cli.formatter").print_info("⚡ 正在启动 TianCode 自动化基准评测 (SWE-bench 体系)...")
-            report = BenchmarkRunner(engine=engine)
-            print(report.run_suite(problem_ids=pids).format_table())
-            return
-
-        resumed_session_id = _resolve_resumed_session(engine, args)
-
-        if args.task:
-            task_str = " ".join(args.task)
-            thread_id = resumed_session_id or f"oneshot_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-            _run_oneshot_task(engine, task_str, thread_id)
-        elif resumed_session_id:
-            _sym("start_repl", "tiancode.cli.repl")(engine, session_id=resumed_session_id)
-        else:
-            _sym("start_repl", "tiancode.cli.repl")(engine)
-    finally:
-        if hasattr(engine, "close"):
-            engine.close()
+    real_stdout = sys.stdout
+    # 无头模式下 stdout 保留给结构化结果，其余所有终端输出改道 stderr
+    with contextlib.redirect_stdout(sys.stderr) if headless else contextlib.nullcontext():
+        engine = _sym("TianCodeEngine", "tiancode.core.engine")(settings=settings)
+        try:
+            perm_mode = _resolve_permission_mode(args)
+            if hasattr(engine, "set_permission_mode"):
+                # 无头模式不提供交互回调：ask 模式下的写操作与步数续跑均 fail-closed
+                engine.set_permission_mode(perm_mode, prompt_fn=None if headless else _terminal_approval_prompt)
+            _dispatch(engine, args, perm_mode, headless, real_stdout)
+        finally:
+            if hasattr(engine, "close"):
+                engine.close()
 
 
 if __name__ == "__main__":
