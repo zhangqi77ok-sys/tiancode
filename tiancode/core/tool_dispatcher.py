@@ -109,12 +109,14 @@ class SafeToolDispatcher:
         max_workers: int = DEFAULT_MAX_WORKERS,
         max_tool_output_chars: int = DEFAULT_MAX_TOOL_OUTPUT_CHARS,
         permission_guard: Optional[PermissionGuard] = None,
+        hook_runner: Optional[Any] = None,
     ) -> None:
         self._tool_map: Dict[str, BaseTool] = {t.name: t for t in tools}
         self._loop_detector = DoomLoopDetector(max_repeats=max_loop_repeats)
         self._max_workers = max(1, max_workers)
         self._max_tool_output_chars = max(0, max_tool_output_chars)
         self._permission_guard = permission_guard
+        self._hook_runner = hook_runner
 
     def reset_loop_guard(self) -> None:
         """Reset underlying Doom-Loop detection counters."""
@@ -200,6 +202,10 @@ class SafeToolDispatcher:
         try:
             raw = tool_obj.invoke(args)
             text = raw if isinstance(raw, str) else str(raw)
+            if self._hook_runner is not None:
+                # PostToolUse 钩子反馈拼接进工具结果，让模型看到格式化/校验等外部反馈
+                feedback = self._hook_runner.post_tool_use(name, args, text)
+                text = f"{text}\n{feedback}" if feedback else text
             if self._max_tool_output_chars > 0 and len(text) > self._max_tool_output_chars:
                 text = truncate_output(text, max_length=self._max_tool_output_chars)
             return ToolMessage(content=text, tool_call_id=call_id, name=name)
@@ -208,16 +214,13 @@ class SafeToolDispatcher:
             msg = f"❌ 工具 '{name}' 参数或执行异常: {exc}{hint}"
             return ToolMessage(content=msg, tool_call_id=call_id, name=name)
 
-    def __call__(self, state: Dict[str, Any]) -> Dict[str, List[ToolMessage]]:
-        """Dispatch tool_calls safely with Doom-Loop blocking and read-only parallelism."""
-        tool_calls = self._extract_tool_calls(state)
-        if not tool_calls:
-            return {"messages": []}
-
+    def _precheck(
+        self, tool_calls: List[Dict[str, Any]],
+    ) -> Tuple[Dict[int, ToolMessage], List[Tuple[int, Dict[str, Any]]], Dict[int, str]]:
+        """Sequentially apply loop breaker, permissions, and PreToolUse hooks on the coordinator thread."""
         results_by_idx: Dict[int, ToolMessage] = {}
         allowed: List[Tuple[int, Dict[str, Any]]] = []
-
-        # Pre-check loop breaker and permissions sequentially on coordinator thread (race-free)
+        pre_notes: Dict[int, str] = {}
         for idx, tc in enumerate(tool_calls):
             name = str(tc.get("name", "unknown"))
             args = self._parse_args(tc.get("args"))
@@ -225,28 +228,48 @@ class SafeToolDispatcher:
             if not loop_exempt and self._loop_detector.would_block(name, args):
                 results_by_idx[idx] = self._build_loop_breaker_msg(tc)
                 continue
-            if self._permission_guard is not None:
-                check_res = self._permission_guard.check(name, args)
-                if not check_res.allowed:
-                    results_by_idx[idx] = self._build_permission_denied_msg(tc, check_res.reason)
-                    continue
+            denial = self._gate_reason(name, args, pre_notes, idx)
+            if denial:
+                results_by_idx[idx] = self._build_permission_denied_msg(tc, denial)
+                continue
             if not loop_exempt:
                 self._loop_detector.record(name, args)
             allowed.append((idx, tc))
+        return results_by_idx, allowed, pre_notes
 
+    def _gate_reason(self, name: str, args: Any, pre_notes: Dict[int, str], idx: int) -> str:
+        """Return a denial reason from permissions or PreToolUse hooks; record non-blocking hook notes."""
+        if self._permission_guard is not None:
+            check_res = self._permission_guard.check(name, args)
+            if not check_res.allowed:
+                return check_res.reason
+        if self._hook_runner is None:
+            return ""
+        outcome = self._hook_runner.pre_tool_use(name, args)
+        if outcome.blocked:
+            return outcome.feedback
+        if outcome.feedback:
+            pre_notes[idx] = f"[Hook 提示] {outcome.feedback}"
+        return ""
+
+    def _defer_batch_verification(self, allowed: List[Tuple[int, Dict[str, Any]]]) -> None:
+        """Defer post-edit verification to the final mutating call in a batch."""
+        mutating = [i for i, (_, tc) in enumerate(allowed) if str(tc.get("name", "")) in ("edit_file", "multi_edit", "write_file")]
+        for pos in mutating[:-1]:
+            idx, tc = allowed[pos]
+            parsed = self._parse_args(tc.get("args"))
+            if isinstance(parsed, dict) and "skip_verify" not in parsed:
+                allowed[pos] = (idx, {**tc, "args": {**parsed, "skip_verify": True}})
+
+    def __call__(self, state: Dict[str, Any]) -> Dict[str, List[ToolMessage]]:
+        """Dispatch tool_calls safely with Doom-Loop blocking, hooks, and read-only parallelism."""
+        tool_calls = self._extract_tool_calls(state)
+        if not tool_calls:
+            return {"messages": []}
+
+        results_by_idx, allowed, pre_notes = self._precheck(tool_calls)
         if allowed:
-            # Batch optimization: defer post-edit test verification to the final mutating call in a batch
-            mutating_indices = [
-                i for i, (_, tc) in enumerate(allowed)
-                if str(tc.get("name", "")) in ("edit_file", "multi_edit", "write_file")
-            ]
-            if len(mutating_indices) > 1:
-                for pos in mutating_indices[:-1]:
-                    idx, tc = allowed[pos]
-                    parsed = self._parse_args(tc.get("args"))
-                    if isinstance(parsed, dict) and "skip_verify" not in parsed:
-                        allowed[pos] = (idx, {**tc, "args": {**parsed, "skip_verify": True}})
-
+            self._defer_batch_verification(allowed)
             is_pure_read_only = len(allowed) > 1 and all(
                 str(tc.get("name", "")) in READ_ONLY_TOOLS for _, tc in allowed
             )
@@ -260,5 +283,8 @@ class SafeToolDispatcher:
                 for idx, tc in allowed:
                     results_by_idx[idx] = self._execute_single(tc)
 
+        for idx, note in pre_notes.items():
+            msg = results_by_idx[idx]
+            results_by_idx[idx] = ToolMessage(content=f"{note}\n{msg.content}", tool_call_id=msg.tool_call_id, name=msg.name)
         ordered = [results_by_idx[i] for i in range(len(tool_calls))]
         return {"messages": ordered}

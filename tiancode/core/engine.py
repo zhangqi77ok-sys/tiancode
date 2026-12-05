@@ -137,6 +137,10 @@ class TianCodeEngine:
         from tiancode.tools.bg_process import BackgroundProcessManager
 
         self.bg_processes = BackgroundProcessManager(lambda: self.settings.work_dir)
+        # 生命周期钩子：全局 hooks 直接生效，项目 hooks 须经 /hooks trust 信任后才启用
+        from tiancode.core.hooks import HookRunner
+
+        self.hook_runner = HookRunner(settings.work_dir)
 
         # 3. Dynamic Skills & Project Rules Extension
         from tiancode.core.project_rules import ProjectRulesLoader
@@ -193,6 +197,8 @@ class TianCodeEngine:
         self.subagent_runner.work_dir = target_path
         self.skill_loader.workspace_dir = target_path
         self._task_system_prompt = None
+        if hasattr(self, "hook_runner"):
+            self.hook_runner.reload(target_path)
         self.reload_llm()
         if hasattr(self, "memory_store"):
             self.memory_store.touch_workspace(
@@ -339,7 +345,9 @@ class TianCodeEngine:
                 self.usage_tracker.record_turn(model=self.settings.model, usage_metadata=response.usage_metadata)
             return {"messages": [response]}
 
-        self.tool_dispatcher = SafeToolDispatcher(self.tools, permission_guard=self.permission_guard)
+        self.tool_dispatcher = SafeToolDispatcher(
+            self.tools, permission_guard=self.permission_guard, hook_runner=getattr(self, "hook_runner", None),
+        )
         builder = StateGraph(MessagesState)
         builder.add_node("brain", brain_node)
         builder.add_node("tools", lambda s: self.tool_dispatcher(s))
@@ -371,6 +379,9 @@ class TianCodeEngine:
         compact_notice = auto_compact_thread(self, config)
         if compact_notice:
             yield {"type": "notice", "content": compact_notice}
+        hook_runner = getattr(self, "hook_runner", None)
+        for warning in hook_runner.drain_warnings() if hook_runner is not None else []:
+            yield {"type": "notice", "content": f"⚠️ {warning}"}
         # Snapshot static prompt once per task to eliminate per-step disk scans and preserve KV cache
         self._task_system_prompt = self._build_static_system_prompt()
         seen_tools: set = set()
@@ -400,6 +411,9 @@ class TianCodeEngine:
                 turn_tokens = max(0, tokens.total_tokens - before_tokens)
                 if turn_tokens > 0:
                     yield {"type": "usage_summary", "turn_tokens": turn_tokens, "session_tokens": tokens.total_tokens, "session_cost": cost.total_cost}
+            # Stop 钩子只在本轮正常结束后执行，输出仅展示给用户
+            for stop_notice in hook_runner.stop(thread_id) if hook_runner is not None else []:
+                yield {"type": "notice", "content": stop_notice}
         finally:
             if sigint_installed:
                 signal.signal(signal.SIGINT, previous_sigint)
