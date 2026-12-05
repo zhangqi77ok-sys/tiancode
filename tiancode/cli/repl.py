@@ -212,11 +212,15 @@ def start_repl(engine: TianCodeEngine, session_id: Optional[str] = None) -> None
         if cmd_handler.is_slash_command(user_input):
             cmd_handler.execute(user_input)
             continue
+        # 自定义斜杠命令展开为任务提示词；未匹配时保持原样发送给模型
+        custom_prompt = cmd_handler.expand_custom(user_input) if user_input.startswith("/") else None
+        if custom_prompt is not None:
+            TerminalFormatter.print_info(f"🧩 已展开自定义命令 {user_input.split()[0]}")
 
         try:
             current_thread = getattr(engine, "active_session_id", resolved_id)
             work_dir = getattr(getattr(engine, "settings", None), "work_dir", None)
-            effective_prompt = prepare_task_prompt(user_input, work_dir)
+            effective_prompt = prepare_task_prompt(custom_prompt or user_input, work_dir)
             TerminalFormatter.render_task_stream(engine.stream_task(effective_prompt, thread_id=current_thread), use_spinner=True)
         except KeyboardInterrupt:
             TerminalFormatter.print_warning("已取消当前生成。未完成的工具调用已标记为中断，可以继续输入。")

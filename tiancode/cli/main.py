@@ -287,13 +287,25 @@ def _run_eval(engine: Any, args: argparse.Namespace, perm_mode: Any) -> None:
     print(BenchmarkRunner(engine=engine).run_suite(problem_ids=pids).format_table())
 
 
+def _expand_custom_task(engine: Any, task_str: str) -> str:
+    """Expand a leading '/name args' custom command template for one-shot and headless runs."""
+    work_dir = getattr(getattr(engine, "settings", None), "work_dir", None)
+    if not task_str.startswith("/") or not isinstance(work_dir, (str, Path)):
+        return task_str
+    from tiancode.cli.custom_commands import expand_custom_prompt
+    from tiancode.cli.widgets import SLASH_COMMAND_HINTS
+
+    expanded = expand_custom_prompt(task_str, Path(work_dir), reserved=[name for name, _ in SLASH_COMMAND_HINTS])
+    return expanded or task_str
+
+
 def _dispatch(engine: Any, args: argparse.Namespace, perm_mode: Any, headless: bool, real_stdout: Any) -> None:
     """Route to eval, headless, one-shot, or interactive REPL."""
     if args.task and args.task[0] == "eval":
         _run_eval(engine, args, perm_mode)
         return
     resumed_session_id = _resolve_resumed_session(engine, args)
-    task_str = _resolve_task_text(args, headless)
+    task_str = _expand_custom_task(engine, _resolve_task_text(args, headless))
     if headless:
         if not task_str:
             sys.stderr.write("❌ 无头模式需要提供任务指令（命令行参数或标准输入）。\n")

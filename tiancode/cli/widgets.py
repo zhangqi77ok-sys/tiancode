@@ -26,6 +26,8 @@ SLASH_COMMAND_HINTS: Tuple[Tuple[str, str], ...] = (
     ("/init", "扫描项目生成 TIANCODE.md (--force 覆盖)"),
     ("/rules", "查看已自动加载的工程规范 (AGENTS.md/TIANCODE.md)"),
     ("/mcp", "查看或重载外部 MCP 服务状态与工具 (/mcp [reload|tools])"),
+    ("/hooks", "查看生命周期钩子或信任项目 hooks (/hooks [trust])"),
+    ("/commands", "列出自定义斜杠命令 (.tiancode/commands/*.md)"),
     ("/cd", "切换当前工作区项目目录 (/cd <path>)"),
     ("/memory", "查看或清空跨会话认知记忆"),
     ("/remember", "固化一条长期事实/规范进语义记忆"),
@@ -78,6 +80,25 @@ class CompositeInputCompleter(Completer):
         self._cached_root: Optional[str] = None
         self._cached_at: float = 0.0
         self._cached_files: List[str] = []
+        self._cmd_cache_root: Optional[str] = None
+        self._cmd_cache_at: float = 0.0
+        self._cmd_cache: List[Tuple[str, str]] = []
+
+    def _get_custom_commands(self) -> List[Tuple[str, str]]:
+        """Return (name, description) of custom slash commands with a short TTL cache."""
+        raw_dir = self._get_work_dir() if self._get_work_dir is not None else None
+        if not isinstance(raw_dir, (str, Path)):
+            return []
+        root_key = str(Path(raw_dir).resolve())
+        now = time.monotonic()
+        if self._cmd_cache_root != root_key or (now - self._cmd_cache_at) > 3.0:
+            from tiancode.cli.custom_commands import load_custom_commands
+
+            commands = load_custom_commands(Path(root_key), reserved=[name for name, _ in SLASH_COMMAND_HINTS])
+            self._cmd_cache = [(c.name, f"🧩 {c.description}") for c in commands.values()]
+            self._cmd_cache_root = root_key
+            self._cmd_cache_at = now
+        return self._cmd_cache
 
     def _get_files(self) -> List[str]:
         if self._get_work_dir is None:
@@ -99,7 +120,7 @@ class CompositeInputCompleter(Completer):
         stripped = raw_before.lstrip()
         if stripped.startswith("/") and " " not in stripped:
             prefix = stripped.lower()
-            for cmd, desc in SLASH_COMMAND_HINTS:
+            for cmd, desc in (*SLASH_COMMAND_HINTS, *self._get_custom_commands()):
                 if cmd.startswith(prefix):
                     yield Completion(cmd, start_position=-len(stripped), display_meta=desc)
             return

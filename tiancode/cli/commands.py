@@ -1,5 +1,6 @@
 """Slash command router and workspace/session/git command handlers for TianCode REPL."""
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple
 
 from rich import box
@@ -31,6 +32,7 @@ _HELP_GROUPS: Tuple[Tuple[str, str], ...] = (
     ("/init [--force] | /rules", "扫描技术栈生成 TIANCODE.md 规范或查看已加载工程规约"),
     ("/mcp [reload|tools]", "查看外部 MCP 服务状态、已挂载工具或重连 mcp.json 服务"),
     ("/hooks [trust]", "查看已启用的生命周期钩子或信任当前项目 hooks"),
+    ("/commands", "列出 .tiancode/commands/*.md 自定义斜杠命令（支持 $ARGUMENTS）"),
     ("/cd <dir>", "切换当前工作区沙箱并重锚 Git/文件工具"),
     ("/memory [clear] | /remember <事实>", "查看跨会话认知记忆档案或固化长期知识"),
     ("/config show | set <k> <v>", "查看或热更新配置 (key/url/model/max_chars/timeout/auto_heal)"),
@@ -66,6 +68,7 @@ class SlashCommandHandler:
             "/init": lambda arg: handle_init(self.engine, arg),
             "/mcp": lambda arg: handle_mcp(self.engine, arg),
             "/hooks": self._handle_hooks,
+            "/commands": lambda _: self._handle_custom_commands(),
             "/rules": lambda _: handle_rules(self.engine),
             "/cd": lambda arg: handle_cd(self.engine, arg),
             "/memory": lambda arg: handle_memory(self.engine, arg),
@@ -96,6 +99,30 @@ class SlashCommandHandler:
 
     def _apply_config_set(self, prop: str, val: str) -> None:
         apply_config_set(self.engine, prop, val)
+
+    def expand_custom(self, text: str) -> Optional[str]:
+        """Expand a user-defined '/name args' template into a task prompt (built-ins take precedence)."""
+        from tiancode.cli.custom_commands import expand_custom_prompt
+
+        work_dir = getattr(getattr(self.engine, "settings", None), "work_dir", None)
+        if not isinstance(work_dir, (str, Path)):
+            return None
+        return expand_custom_prompt(text, Path(work_dir), reserved=self._handlers.keys())
+
+    def _handle_custom_commands(self) -> None:
+        """List project/global custom slash commands."""
+        from tiancode.cli.custom_commands import global_commands_dir, load_custom_commands, project_commands_dir
+
+        work_dir = self.engine.settings.work_dir
+        commands = load_custom_commands(work_dir, reserved=self._handlers.keys())
+        if not commands:
+            TerminalFormatter.print_info(
+                f"尚未定义自定义命令。可在 {project_commands_dir(work_dir)} 或 {global_commands_dir()} 创建 <name>.md 模板（支持 $ARGUMENTS）。"
+            )
+            return
+        headers = [("命令", {"style": f"bold {BRAND_COLOR}", "no_wrap": True}), ("来源", {"style": SUCCESS_COLOR, "no_wrap": True}), ("描述", {"style": TEXT_MUTED})]
+        rows = [(Text(c.name), "项目" if c.source == "project" else "全局", Text(c.description)) for c in commands.values()]
+        print_table("🧩 自定义斜杠命令", headers, rows)
 
     def _handle_hooks(self, arg: str = "") -> None:
         """Show active hooks, or trust the current project's hooks file after user review."""
