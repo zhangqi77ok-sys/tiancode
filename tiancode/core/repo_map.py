@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterator, List, Set, Tuple, Union
 
 DEFAULT_MAX_REPO_FILES = 120
 DEFAULT_MAX_REPO_CHARS = 16_000
+MAX_RANK_CANDIDATES = 1_500
 _EXTRA_IGNORED_DIRS: Set[str] = {"env", "tiancode.egg-info"}
 _JS_TS_EXTS: Tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 _POLYGLOT_EXTS: Tuple[str, ...] = (".java", ".go", ".rs")
@@ -226,6 +227,43 @@ def _clip_first_block(pending: List[str], available_chars: int) -> List[str]:
     return clipped
 
 
+def _ordered_source_files(
+    scan_dir: Path,
+    resolved_root: Path,
+    max_depth: int,
+    ignored: Set[str],
+    *,
+    max_files: int,
+    focus: str,
+) -> Tuple[List[Tuple[str, str, Path]], bool, bool]:
+    """Collect candidates and rank them by reference PageRank when truncation would occur or focus is set."""
+    candidates: List[Tuple[str, str, Path]] = []
+    capped = False
+    for item in _iter_valid_source_files(scan_dir, resolved_root, max_depth, ignored):
+        candidates.append(item)
+        if len(candidates) >= MAX_RANK_CANDIDATES:
+            capped = True
+            break
+    focus_terms = [t for t in re.split(r"[,\s]+", focus or "") if t]
+    if not focus_terms and len(candidates) <= max_files:
+        return candidates, capped, False
+    from tiancode.core.repo_rank import rank_source_files
+
+    by_rel = {item[2].relative_to(resolved_root).as_posix(): item for item in candidates}
+    ordered = rank_source_files([(rel, item[2]) for rel, item in by_rel.items()], focus_terms)
+    return [by_rel[rel] for rel in ordered], capped, True
+
+
+def _finalize_map(lines: List[str], rendered_files: int, truncated_reason: str, capped: bool) -> str:
+    """Append truncation notes and the closing rule to a rendered repo map."""
+    if truncated_reason:
+        lines.append(f"\n⚠️ [全景图输出已截断 ({truncated_reason}，共展示 {rendered_files} 个文件)；请使用 grep_search 或 list_files 按子目录精准定位]")
+    if capped:
+        lines.append(f"ℹ️ [候选源文件超过 {MAX_RANK_CANDIDATES} 个，仅对前 {MAX_RANK_CANDIDATES} 个参与排序；可传 directory 缩小范围]")
+    lines.append("\n======================================================\n")
+    return "\n".join(lines)
+
+
 def generate_repo_map(
     work_dir: Path,
     max_depth: int = 4,
@@ -233,8 +271,9 @@ def generate_repo_map(
     directory: str = ".",
     max_files: int = DEFAULT_MAX_REPO_FILES,
     max_chars: int = DEFAULT_MAX_REPO_CHARS,
+    focus: str = "",
 ) -> str:
-    """Scan work_dir (or scoped subdirectory) and format a bounded AST/regex code topology map."""
+    """Scan work_dir (or scoped subdirectory) and format a bounded, relevance-ranked code topology map."""
     from tiancode.tools.file_ops import IGNORED_DIR_NAMES, resolve_safe_path
 
     resolved_dir = work_dir.resolve()
@@ -246,13 +285,18 @@ def generate_repo_map(
         return f"❌ 目录 '{directory}' 不存在或不是有效目录！"
 
     ignored = {d.lower() for d in IGNORED_DIR_NAMES} | _EXTRA_IGNORED_DIRS
+    ordered, capped, ranked = _ordered_source_files(
+        scan_dir, resolved_dir, max_depth, ignored, max_files=max_files, focus=focus,
+    )
     lines = ["🗺️ ====== [TianCode 项目代码全景图 (Repo Map)] ======"]
-    char_count = len(lines[0]) + 1
+    if ranked:
+        lines.append("🎯 [已按符号引用 PageRank 相关性排序，核心文件优先展示]")
+    char_count = sum(len(x) + 1 for x in lines)
     rendered_files = 0
     last_folder = ""
     truncated_reason = ""
 
-    for folder_header, src_file, real_file in _iter_valid_source_files(scan_dir, resolved_dir, max_depth, ignored):
+    for folder_header, src_file, real_file in ordered:
         if rendered_files >= max_files:
             truncated_reason = f"已达文件数上限 {max_files}"
             break
@@ -275,7 +319,4 @@ def generate_repo_map(
 
     if not rendered_files:
         return "💡 当前项目未检测到有效的源代码文件 (.py / .ts / .js / .java / .go / .rs)。"
-    if truncated_reason:
-        lines.append(f"\n⚠️ [全景图输出已截断 ({truncated_reason}，共展示 {rendered_files} 个文件)；请使用 grep_search 或 list_files 按子目录精准定位]")
-    lines.append("\n======================================================\n")
-    return "\n".join(lines)
+    return _finalize_map(lines, rendered_files, truncated_reason, capped)

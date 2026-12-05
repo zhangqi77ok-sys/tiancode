@@ -249,10 +249,15 @@ def create_file_tools(
         return f"当前项目文件{trunc_note}：{matched}"
 
     @tool
-    def get_repo_map(directory: str = ".") -> str:
-        """获取当前工程或指定子目录的代码拓扑全景图（包含模块类、函数与方法签名）。定位跨模块调用或不熟悉项目结构时优先调用。"""
+    def get_repo_map(directory: str = ".", focus: str = "") -> str:
+        """获取当前工程或指定子目录的代码拓扑全景图（包含模块类、函数与方法签名）。定位跨模块调用或不熟悉项目结构时优先调用。
+
+        Args:
+            directory: 扫描的子目录，默认工作区根目录。
+            focus: 可选，逗号分隔的关注文件路径片段或符号名（如 "auth.py,LoginService"），大仓库中会按引用关系优先展示相关文件。
+        """
         from tiancode.core.repo_map import generate_repo_map
-        return generate_repo_map(work_dir, directory=directory)
+        return generate_repo_map(work_dir, directory=directory, focus=focus)
 
     from tiancode.core.search import create_search_tools
     search_tools = create_search_tools(work_dir, IGNORED_DIR_NAMES)
