@@ -293,6 +293,12 @@ def create_file_tools(
         hint_part = f" {line_hint}" if line_hint else ""
         summary = f"✅ 文件 '{filename}' {action_label} (+{diff.additions} / -{diff.deletions}){hint_part}"
         if auto_heal and not skip_verify:
+            # 先做秒级静态诊断，再跑项目测试，两类反馈都回传给模型自愈
+            from tiancode.core.diagnostics import run_post_edit_diagnostics
+
+            diag = run_post_edit_diagnostics(work_dir, filename, timeout=verify_timeout)
+            if diag:
+                summary += f"，{diag}"
             test_res = _run_post_edit_verification(work_dir, filename, timeout=verify_timeout)
             if test_res:
                 summary += f"，{test_res}"
