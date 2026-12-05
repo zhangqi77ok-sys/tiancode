@@ -61,6 +61,7 @@ SAFE_READ_TOOLS = frozenset({
     "invoke_subagent",
     "recall_memory",
     "web_fetch",
+    "web_search",
     "git_status",
     "git_diff",
     "read_background_output",

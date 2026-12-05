@@ -17,6 +17,7 @@ READ_ONLY_TOOLS: FrozenSet[str] = frozenset({
     "list_files",
     "get_repo_map",
     "web_fetch",
+    "web_search",
     "git_status",
     "git_diff",
     "invoke_subagent",

@@ -231,11 +231,18 @@ def fetch_url_content(
 
 
 def create_web_tools() -> List[BaseTool]:
-    """Factory creating SSRF-protected read-only web fetch tools."""
+    """Factory creating SSRF-protected read-only web fetch and web search tools."""
 
     @tool
     def web_fetch(url: str, max_chars: int = 12000) -> str:
         """只读抓取公网 http/https 文档网页并提取纯文本内容（自动拦截内网/回环地址）。"""
         return fetch_url_content(url=url, max_chars=max_chars)
 
-    return [web_fetch]
+    @tool
+    def web_search(query: str, max_results: int = 5) -> str:
+        """联网搜索最新文档、报错解决方案或库版本信息，返回标题/链接/摘要（配置 TAVILY_API_KEY 时使用 Tavily，否则使用 DuckDuckGo）；需要全文时再用 web_fetch 打开链接。"""
+        from tiancode.tools.search_ops import web_search_text
+
+        return web_search_text(query, max_results=max_results)
+
+    return [web_fetch, web_search]
