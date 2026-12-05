@@ -107,6 +107,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只读安全模式，禁止所有写入、修改、删除与命令执行",
     )
+    _add_headless_args(parser)
+    parser.add_argument(
+        "--version", "-v",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    return parser
+
+
+def _add_headless_args(parser: argparse.ArgumentParser) -> None:
+    """Register non-interactive (-p / --output-format) flags for scripts and CI."""
     parser.add_argument(
         "--print", "-p",
         dest="print_mode",
@@ -120,12 +131,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="text",
         help="无头输出格式：text 纯文本 / json 单个结果对象 / stream-json 逐事件 JSON Lines（非 text 时自动启用无头模式）",
     )
-    parser.add_argument(
-        "--version", "-v",
-        action="version",
-        version=f"%(prog)s {__version__}",
-    )
-    return parser
 
 
 def _resolve_permission_mode(args: argparse.Namespace) -> Any:

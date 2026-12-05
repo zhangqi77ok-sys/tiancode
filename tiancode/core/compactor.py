@@ -192,7 +192,6 @@ class ContextCompactor:
         tail_msgs = masked_msgs[safe_start_idx:]
 
         if dropped_messages:
-            # 摘要器读取未被观测折叠的原始消息，保证语义摘要信息完整
             card = self._build_card(messages[1:safe_start_idx], dropped_messages)
             return self._seal([first_msg, card] + tail_msgs)
         return self._seal([first_msg] + tail_msgs)

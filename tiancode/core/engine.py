@@ -133,14 +133,7 @@ class TianCodeEngine:
             usage_tracker=self.usage_tracker,
             model_name=settings.model,
         )
-        # 后台常驻进程管理器：工作区切换后新进程自动使用最新目录
-        from tiancode.tools.bg_process import BackgroundProcessManager
-
-        self.bg_processes = BackgroundProcessManager(lambda: self.settings.work_dir)
-        # 生命周期钩子：全局 hooks 直接生效，项目 hooks 须经 /hooks trust 信任后才启用
-        from tiancode.core.hooks import HookRunner
-
-        self.hook_runner = HookRunner(settings.work_dir)
+        self.bg_processes, self.hook_runner = self._create_runtime_extensions(settings)
 
         # 3. Dynamic Skills & Project Rules Extension
         from tiancode.core.project_rules import ProjectRulesLoader
@@ -164,6 +157,13 @@ class TianCodeEngine:
     def _select_snapshot_store(self, work_dir: Path) -> SnapshotStore:
         git_store = GitSnapshotStore(work_dir=work_dir)
         return git_store if git_store.is_git_repo() else InMemorySnapshotStore(work_dir=work_dir)
+
+    def _create_runtime_extensions(self, settings: Settings) -> tuple[Any, Any]:
+        """Background process manager (follows workspace switches) and hooks (project hooks need /hooks trust)."""
+        from tiancode.core.hooks import HookRunner
+        from tiancode.tools.bg_process import BackgroundProcessManager
+
+        return BackgroundProcessManager(lambda: self.settings.work_dir), HookRunner(settings.work_dir)
 
     def switch_workspace(
         self,
@@ -373,33 +373,14 @@ class TianCodeEngine:
 
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": DEFAULT_RECURSION_LIMIT}
         repair_pending_tool_calls(self, config)
-        # 轮首在工具调用已闭合后做一次 LLM 语义压缩，结果写回 checkpoint
-        from tiancode.core.llm_compactor import auto_compact_thread
-
-        compact_notice = auto_compact_thread(self, config)
-        if compact_notice:
-            yield {"type": "notice", "content": compact_notice}
+        yield from self._turn_start_notices(config)
         hook_runner = getattr(self, "hook_runner", None)
-        for warning in hook_runner.drain_warnings() if hook_runner is not None else []:
-            yield {"type": "notice", "content": f"⚠️ {warning}"}
         # Snapshot static prompt once per task to eliminate per-step disk scans and preserve KV cache
         self._task_system_prompt = self._build_static_system_prompt()
         seen_tools: set = set()
         splitter = ThinkTagStreamSplitter()
         before_tokens = self.usage_tracker.get_session_stats()[0].total_tokens if hasattr(self, "usage_tracker") else 0
-
-        previous_sigint = signal.getsignal(signal.SIGINT)
-
-        def _on_sigint(signum: int, frame: Any) -> None:
-            abort_blocking_llm_reads(self.llm)
-            raise KeyboardInterrupt
-
-        sigint_installed = False
-        try:
-            signal.signal(signal.SIGINT, _on_sigint)
-            sigint_installed = True
-        except ValueError:
-            sigint_installed = False
+        sigint_installed, previous_sigint = self._install_sigint_handler()
 
         try:
             yield from self._stream_graph_with_retry(prompt, config, seen_tools, splitter)
@@ -422,6 +403,31 @@ class TianCodeEngine:
             except Exception as exc:
                 logging.getLogger("tiancode.engine").warning(f"中断工具调用补全失败 [{thread_id}]: {exc}")
             self._persist_session_state(thread_id, config)
+
+    def _turn_start_notices(self, config: Dict[str, Any]) -> Generator[Dict[str, Any], None, None]:
+        """Turn-start LLM auto compaction (after tool calls are closed) and pending hook warnings."""
+        from tiancode.core.llm_compactor import auto_compact_thread
+
+        compact_notice = auto_compact_thread(self, config)
+        if compact_notice:
+            yield {"type": "notice", "content": compact_notice}
+        hook_runner = getattr(self, "hook_runner", None)
+        for warning in hook_runner.drain_warnings() if hook_runner is not None else []:
+            yield {"type": "notice", "content": f"⚠️ {warning}"}
+
+    def _install_sigint_handler(self) -> tuple[bool, Any]:
+        """Install a SIGINT handler that unblocks in-flight LLM socket reads; return (installed, previous)."""
+        previous_sigint = signal.getsignal(signal.SIGINT)
+
+        def _on_sigint(signum: int, frame: Any) -> None:
+            abort_blocking_llm_reads(self.llm)
+            raise KeyboardInterrupt
+
+        try:
+            signal.signal(signal.SIGINT, _on_sigint)
+            return True, previous_sigint
+        except ValueError:
+            return False, previous_sigint
 
     @staticmethod
     def _append_note_to_message(msg: Any, note: str) -> Any:

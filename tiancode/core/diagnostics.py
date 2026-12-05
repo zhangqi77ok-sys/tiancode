@@ -116,17 +116,17 @@ def run_post_edit_diagnostics(work_dir: Path, filename: str, timeout: int = LINT
         return None
     spec = resolve_lint_spec(work_dir, rel)
     if spec is None:
-        return "🔎 静态诊断已跳过：本机未检测到该语言可用的 lint 工具。"
+        return "🔎 静态诊断已跳过：本机未检测到该语言可用的 lint 工具"
     from tiancode.tools.execution import _run_managed_process
 
     effective = max(1, min(int(timeout), LINT_TIMEOUT_CAP))
     res = _run_managed_process(spec.argv, work_dir, use_shell=False, timeout=effective)
     if res.timed_out:
-        return f"🔎 静态诊断 ({spec.label}) 超时（超过 {effective} 秒），已终止。"
+        return f"🔎 静态诊断 ({spec.label}) 超时（超过 {effective} 秒），已终止"
     if res.exit_code == 0:
-        return f"🔎 静态诊断 ({spec.label}) 通过。"
+        return f"🔎 静态诊断 ({spec.label}) 通过"
     if res.exit_code in spec.issue_exit_codes:
         lines = _issue_lines(f"{res.stdout}\n{res.stderr}", rel, spec.filter_to_file)
-        return _format_issues(spec.label, lines) if lines else f"🔎 静态诊断 ({spec.label}) 当前文件未发现问题。"
+        return _format_issues(spec.label, lines) if lines else f"🔎 静态诊断 ({spec.label}) 当前文件未发现问题"
     detail = (res.stderr.strip() or res.stdout.strip()).splitlines()
     return f"🔎 静态诊断 ({spec.label}) 执行异常 (Exit {res.exit_code}): {detail[0][:200] if detail else '无输出'}"

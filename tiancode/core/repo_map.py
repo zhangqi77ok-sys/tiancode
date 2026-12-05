@@ -291,6 +291,16 @@ def generate_repo_map(
     lines = ["🗺️ ====== [TianCode 项目代码全景图 (Repo Map)] ======"]
     if ranked:
         lines.append("🎯 [已按符号引用 PageRank 相关性排序，核心文件优先展示]")
+    rendered_files, truncated_reason = _render_ordered(ordered, lines, max_files=max_files, max_chars=max_chars)
+    if not rendered_files:
+        return "💡 当前项目未检测到有效的源代码文件 (.py / .ts / .js / .java / .go / .rs)。"
+    return _finalize_map(lines, rendered_files, truncated_reason, capped)
+
+
+def _render_ordered(
+    ordered: List[Tuple[str, str, Path]], lines: List[str], *, max_files: int, max_chars: int,
+) -> Tuple[int, str]:
+    """Append file blocks to lines within file/char budgets; return (rendered_files, truncated_reason)."""
     char_count = sum(len(x) + 1 for x in lines)
     rendered_files = 0
     last_folder = ""
@@ -316,7 +326,4 @@ def generate_repo_map(
         char_count += pending_chars
         last_folder = folder_header
         rendered_files += 1
-
-    if not rendered_files:
-        return "💡 当前项目未检测到有效的源代码文件 (.py / .ts / .js / .java / .go / .rs)。"
-    return _finalize_map(lines, rendered_files, truncated_reason, capped)
+    return rendered_files, truncated_reason

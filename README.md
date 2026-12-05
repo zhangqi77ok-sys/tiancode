@@ -154,20 +154,30 @@ export TIANCODE_MODEL="deepseek-chat"
 - `tc --no-heal`：禁用写后自动测试与自愈循环。
 - `tc --max-chars 60000`：指定上下文字符预算阈值（超出自动压缩折叠）。
 - `tc --dir <path>` / `--model <name>` / `--key <key>` / `--base-url <url>` / `--version`。
+- `tc -p "任务"` / `echo "任务" | tc -p`：无头模式，不进入交互、不弹审批（ask 模式下写操作 fail-closed，自动化请配合 `--yes`），stdout 只输出最终结果。
+- `tc --output-format json|stream-json "任务"`：输出单个 JSON 结果对象或逐事件 JSON Lines（含工具调用、用量、耗时），退出码 0/1/130 分别表示成功/失败/中断，便于 CI 集成。
 
 ### REPL 交互式斜杠指令
 - `/mode [ask|auto|read_only]`：查看或动态切换当前运行时安全权限模式
 - `/init [--force]` 与 `/rules`：自动探测技术栈/模块生成 `TIANCODE.md`，或查看当前已挂载规约清单
 - `/mcp [reload|tools]`：查看外部 MCP 服务状态、已挂载工具明细，或在修改 `mcp.json` 后重连服务
+- `/hooks [trust]`：查看已启用的 `PreToolUse` / `PostToolUse` / `Stop` 生命周期钩子（`~/.tiancode/hooks.json` 全局生效；项目 `.tiancode/hooks.json` 需审阅后 `/hooks trust`，内容变化需重新信任；PreToolUse 返回码 2 或超时即拦截）
+- `/commands`：列出 `.tiancode/commands/*.md` 与 `~/.tiancode/commands/*.md` 自定义斜杠命令，模板支持 `$ARGUMENTS` 占位（内置命令优先，单发/无头模式同样可用）
 - `/cd <目录>`：手动切换当前会话工作区沙箱并重锚 Git/文件工具
 - `/memory [clear]` 与 `/remember [project:]<事实>`：查看、清空跨会话认知记忆档案或固化长期知识
 - `/config show` 与 `/config set <prop> <val>`：查看或修改持久化配置并即时生效（支持 `key`、`url`、`model`、`max_chars`、`max_msgs`、`timeout`、`auto_heal`）
 - `/doctor`：一键诊断配置、工作目录读写权限、Git 状态与 Python/pytest 环境
-- `/context` & `/compact`：分析当前消息字符占用或立即执行上下文折叠压缩
+- `/context` & `/compact`：分析当前消息字符占用或立即执行上下文折叠压缩（折叠部分由 LLM 生成结构化摘要；历史超过预算 75% 时每轮自动压缩，摘要失败会显式告警并改用规则卡片）
 - `/cost`（`/usage`）：查看推理轮次、缓存命中率与预估费用
 - `/map` / `/plan` / `/skills`：查看 Repo Map 代码拓扑、Planner-Worker 看板及已加载技能
 - `/sessions` / `/switch <id>` / `/clear` / `/status` / `/help` / `/exit`：会话列表、热切换、清空、状态与退出
 - `/diff` / `/undo` / `/commit [msg]` / `/eval [problem_id]`：代码补丁对比、无损回滚、提交与基准评测
+
+### 智能体内置增强工具
+- `get_repo_map(directory, focus)`：大仓库按符号引用 PageRank 相关性排序，`focus` 可传关注文件或符号名。
+- 写后静态诊断：编辑文件后自动调用本机 ruff / pyflakes / tsc / eslint / go vet（仅使用已安装或项目本地工具），问题回传模型自愈。
+- `shell_background` / `read_background_output` / `stop_background` / `list_background_processes`：后台启动 dev server 等常驻进程并按需读取日志，退出时自动清理。
+- `web_search(query)`：配置 `TAVILY_API_KEY` 时使用 Tavily，否则使用 DuckDuckGo；遇到人机验证页面只报告失败，不尝试绕过。
 
 ---
 
