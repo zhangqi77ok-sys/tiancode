@@ -355,11 +355,16 @@ class TianCodeEngine:
         self.active_session_id = thread_id
         self.last_persist_error = None
         if self.sync_config_if_changed():
-            from tiancode.cli.formatter import TerminalFormatter
-            TerminalFormatter.print_info(f"检测到外部配置文件已更新，已自动动态重载连接 ({self.settings.model})！")
+            yield {"type": "notice", "content": f"检测到外部配置文件已更新，已自动动态重载连接 ({self.settings.model})！"}
 
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": DEFAULT_RECURSION_LIMIT}
         repair_pending_tool_calls(self, config)
+        # 轮首在工具调用已闭合后做一次 LLM 语义压缩，结果写回 checkpoint
+        from tiancode.core.llm_compactor import auto_compact_thread
+
+        compact_notice = auto_compact_thread(self, config)
+        if compact_notice:
+            yield {"type": "notice", "content": compact_notice}
         # Snapshot static prompt once per task to eliminate per-step disk scans and preserve KV cache
         self._task_system_prompt = self._build_static_system_prompt()
         seen_tools: set = set()

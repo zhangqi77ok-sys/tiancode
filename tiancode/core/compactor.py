@@ -1,7 +1,7 @@
 """Context compaction, observation masking, and token budget guard for TianCode."""
 
 from dataclasses import dataclass
-from typing import List, Set
+from typing import Callable, List, Optional, Set
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
 
@@ -24,11 +24,13 @@ class ContextCompactor:
         active_recent_tools: int = 2,
         max_tool_output_chars: int = 300,
         max_context_chars: int = 40000,
+        summarizer: Optional[Callable[[List[BaseMessage]], Optional[SystemMessage]]] = None,
     ) -> None:
         self.max_retained_messages = max_retained_messages
         self.active_recent_tools = active_recent_tools
         self.max_tool_output_chars = max_tool_output_chars
         self.max_context_chars = max_context_chars
+        self.summarizer = summarizer
 
     def mask_observations(self, messages: List[BaseMessage]) -> List[BaseMessage]:
         """Fold older ToolMessage contents to prevent token explosion while preserving API contract."""
@@ -125,6 +127,14 @@ class ContextCompactor:
         )
         return SystemMessage(content=card_content)
 
+    def _build_card(self, raw_dropped: List[BaseMessage], masked_dropped: List[BaseMessage]) -> SystemMessage:
+        """Prefer the injected semantic summarizer on unmasked history; use the rule card when it yields nothing."""
+        if self.summarizer is not None:
+            card = self.summarizer(list(raw_dropped))
+            if card is not None:
+                return card
+        return self.generate_compaction_card(masked_dropped)
+
     def _seal(self, messages: List[BaseMessage]) -> List[BaseMessage]:
         """Close open tool calls and drop orphan results after folding."""
         from tiancode.core.stream_events import close_pending_tool_calls
@@ -182,7 +192,8 @@ class ContextCompactor:
         tail_msgs = masked_msgs[safe_start_idx:]
 
         if dropped_messages:
-            card = self.generate_compaction_card(dropped_messages)
+            # 摘要器读取未被观测折叠的原始消息，保证语义摘要信息完整
+            card = self._build_card(messages[1:safe_start_idx], dropped_messages)
             return self._seal([first_msg, card] + tail_msgs)
         return self._seal([first_msg] + tail_msgs)
 

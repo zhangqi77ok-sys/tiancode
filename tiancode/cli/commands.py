@@ -265,9 +265,22 @@ class SlashCommandHandler:
             TerminalFormatter.print_info("当前上下文无历史交互消息，无需压缩。")
             return
         from tiancode.core.compactor import ContextCompactor
+        from tiancode.core.llm_compactor import build_llm_summarizer
         from tiancode.core.stream_events import install_thread_messages
 
-        result = ContextCompactor(max_retained_messages=max_msgs, max_context_chars=max_chars).compact_with_stats(messages)
+        llm = getattr(self.engine, "llm", None)
+        summarizer = (
+            build_llm_summarizer(
+                llm,
+                usage_tracker=getattr(self.engine, "usage_tracker", None),
+                model_name=str(getattr(getattr(self.engine, "settings", None), "model", "") or ""),
+            )
+            if llm is not None
+            else None
+        )
+        result = ContextCompactor(
+            max_retained_messages=max_msgs, max_context_chars=max_chars, summarizer=summarizer,
+        ).compact_with_stats(messages)
         if result.compacted_chars < result.original_chars or len(result.messages) < len(messages):
             installed = install_thread_messages(self.engine.graph, config, result.messages)
             saved = max(0, result.original_chars - result.compacted_chars)

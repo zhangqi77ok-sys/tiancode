@@ -136,6 +136,13 @@ class TerminalFormatter:
             state.flush_markdown()
             return
 
+        if ev_type == "notice" and event.get("content"):
+            state.stop_spinner()
+            state.flush_thinking()
+            state.flush_markdown()
+            state.console.print(Text.assemble(("● ", BRAND_COLOR), (str(event["content"]), TEXT_MUTED)))
+            return
+
         if ev_type == "thinking" and str(event.get("content", "")).strip():
             state.stop_spinner()
             state.flush_markdown()
